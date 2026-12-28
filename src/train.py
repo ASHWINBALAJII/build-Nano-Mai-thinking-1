@@ -321,9 +321,26 @@ train_loader = DataLoaderLite(B=16, T=1024)
 torch.set_float32_matmul_precision('highest')   # true FP32 for the FP32 router / lm_head matmuls (paper 2.6.3), bf16 autocast covers the rest
 
 
+max_lr = 2e-4            # paper 2.6.2 peak
+min_lr = max_lr * 0.1    # paper: 2e-5, final-to-peak ratio 0.1
+warmup_steps = 10        # placeholder; paper warms up ~12B tokens, set from token budget once data is streamed
+max_steps = 100
+def get_lr(it):
+    # 1) linear warmup for warmup_iters steps
+    if it < warmup_steps:
+        return max_lr * (it+1) / warmup_steps
+    # 2) if it > lr_decay_iters, return min learning rate
+    if it > max_steps:
+        return min_lr
+    # 3) in between, use cosine decay down to min learning rate
+    decay_ratio = (it - warmup_steps) / (max_steps - warmup_steps)
+    assert 0 <= decay_ratio <= 1
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio)) # coeff starts at 1 and goes to 0
+    return min_lr + coeff * (max_lr - min_lr)
+
 #optimize
-optimizer=torch.optim.AdamW(model.parameters(),lr=3e-4)
-for i in range(100):
+optimizer = torch.optim.AdamW(model.parameters(), lr=max_lr, betas=(0.95, 0.925), eps=1e-8)   # paper 2.6.2
+for step in range(max_steps):
     t0 = time.time()
     x, y = train_loader.next_batch()
     x, y = x.to(device), y.to(device)
@@ -332,6 +349,11 @@ for i in range(100):
     with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
         logits, loss, aux = model(x, y)
     loss.backward()
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)   # paper: global grad norm clipped to 1.0
+    # determine and set the learning rate for this iteration
+    lr = get_lr(step)
+    for param_group in optimizer.param_groups:
+        param_group['lr'] = lr
     optimizer.step()
     if device == "cuda":
         torch.cuda.synchronize() # wait for the GPU to finish work
@@ -340,7 +362,7 @@ for i in range(100):
     tokens_processed = train_loader.B * train_loader.T
     tokens_per_sec = tokens_processed / dt
     aux_v = aux.item()
-    print(f"step {i:4d} | loss: {loss.item() - aux_v:.6f} | aux: {aux_v:.6f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
+    print(f"step {step:4d} | loss: {loss.item() - aux_v:.6f} | aux: {aux_v:.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
 
 
 
