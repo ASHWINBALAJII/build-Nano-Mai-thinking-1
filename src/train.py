@@ -318,7 +318,7 @@ class DataLoaderLite:
         return x, y
 train_loader = DataLoaderLite(B=16, T=1024)
 
-torch.set_float32_matmul_precision('high')   # TF32 for any matmul still running in FP32 (e.g. our FP32 router / lm_head)
+torch.set_float32_matmul_precision('highest')   # true FP32 for the FP32 router / lm_head matmuls (paper 2.6.3), bf16 autocast covers the rest
 
 
 #optimize
