@@ -133,7 +133,7 @@ class SparseMoE(nn.Module):                   # Latent MoE
         self.experts = nn.ModuleList([Expert(config) for _ in range(config.num_experts)])
         # expert counts summed over the whole global batch (all micro steps)
         self.register_buffer("counts_acc", torch.zeros(config.num_experts), persistent=False)
-        self.register_buffer("f_global", torch.zeros(config.num_experts), persistent=False)
+        self.register_buffer("f_global", torch.zeros(config.num_experts)) # saved in checkpoints
     def end_global_batch(self):                        # call once after each optimizer step
         self.f_global.copy_(self.counts_acc / self.counts_acc.sum().clamp(min=1))
         self.counts_acc.zero_()
@@ -359,7 +359,8 @@ class DataLoaderLite:
             # stream train from hf , nothing saved to disk
             self.close()
             ds = load_dataset("DKYoon/SlimPajama-6B", split="train", streaming=True)
-            self.docs = iter(ds.shuffle(seed=1337, buffer_size=10_000))
+            self.ds = ds.shuffle(seed=1337, buffer_size=10_000)
+            self.docs = iter(self.ds)
             self.buffer = []
 
     def next_docs(self, n=256):
@@ -369,8 +370,20 @@ class DataLoaderLite:
                 texts.append(next(self.docs)["text"])
             except StopIteration: # went through all 6B tokens , start over
                 self.docs.close()
-                self.docs = iter(load_dataset("DKYoon/SlimPajama-6B", split="train", streaming=True))
+                self.ds = load_dataset("DKYoon/SlimPajama-6B", split="train", streaming=True)
+                self.docs = iter(self.ds)
         return texts
+
+    # where we are in the stream , so a resumed run doesnt see the same docs again
+    # (the 10k docs sitting in the shuffle buffer get skipped on resume , hf doesnt save them)
+    def state_dict(self):
+        return {"ds": self.ds.state_dict(), "buffer": self.buffer}
+
+    def load_state_dict(self, state):
+        self.close()
+        self.ds.load_state_dict(state["ds"])
+        self.docs = iter(self.ds)
+        self.buffer = state["buffer"]
 
     def close(self):
         # close the hf stream ourselves , otherwise python hangs on exit
@@ -407,6 +420,12 @@ train_loader = DataLoaderLite(B=B, T=T, split="train")
 val_loader = DataLoaderLite(B=B, T=T, split="val")
 atexit.register(train_loader.close) # still closes the stream if training crashes or ctrl+c
 
+# checkpoints and logs go here , on the cloud box point LOG_DIR at the persistent disk
+log_dir = os.environ.get("LOG_DIR", "log")
+os.makedirs(log_dir, exist_ok=True)
+log_file = os.path.join(log_dir, "log.txt")
+ckpt_path = os.path.join(log_dir, "latest.pt")
+
 torch.set_float32_matmul_precision('highest')   # keep router and lm_head in real fp32
 
 
@@ -429,7 +448,24 @@ def get_lr(it):
 
 #optimize
 optimizer = model.configure_optimizers(weight_decay=0.1, attn_weight_decay=0.01, embed_weight_decay=0.005, learning_rate=max_lr, device=device)
-for step in range(max_steps):
+
+# if theres a checkpoint pick up from it , otherwise start fresh
+start_step = 0
+if os.path.exists(ckpt_path):
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    raw_model.load_state_dict(ckpt['model'])
+    optimizer.load_state_dict(ckpt['optimizer'])
+    train_loader.load_state_dict(ckpt['loader'])
+    torch.set_rng_state(ckpt['rng'])
+    if device == "cuda" and ckpt['cuda_rng'] is not None:
+        torch.cuda.set_rng_state(ckpt['cuda_rng'])
+    start_step = ckpt['step'] + 1
+    print(f"resumed from {ckpt_path} at step {start_step}")
+else:
+    with open(log_file, "w") as f: # fresh run , clear the log
+        pass
+
+for step in range(start_step, max_steps):
     t0 = time.time()
     last_step = (step == max_steps - 1)
 
@@ -449,6 +485,8 @@ for step in range(max_steps):
                 loss = (loss - aux) / val_loss_steps # only the lm loss
                 val_loss_accum += loss.detach()
         print(f"validation loss: {val_loss_accum.item():.4f}")
+        with open(log_file, "a") as f:
+            f.write(f"{step} val {val_loss_accum.item():.4f}\n")
 
     # once in a while generate from the model (except step 0, which is noise)
     # uses raw_model since the compiled one recompiles for every new length
@@ -515,6 +553,24 @@ for step in range(max_steps):
     tokens_per_sec = tokens_processed / dt
     aux_v = aux_accum.item()
     print(f"step {step:5d} | loss: {loss_accum.item() - aux_v:.6f} | aux: {aux_v:.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
+    with open(log_file, "a") as f:
+        f.write(f"{step} train {loss_accum.item() - aux_v:.6f}\n")
+
+    # save everything needed to resume , ~0.7GB with the adam state
+    # write to a tmp file first so dying mid save cant break the last good checkpoint
+    if (step > 0 and step % 250 == 0) or last_step:
+        checkpoint = {
+            'model': raw_model.state_dict(),
+            'optimizer': optimizer.state_dict(),
+            'loader': train_loader.state_dict(),
+            'config': raw_model.config,
+            'step': step,
+            'rng': torch.get_rng_state(),
+            'cuda_rng': torch.cuda.get_rng_state() if device == "cuda" else None,
+        }
+        torch.save(checkpoint, ckpt_path + ".tmp")
+        os.replace(ckpt_path + ".tmp", ckpt_path)
+        print(f"saved checkpoint at step {step}")
 
 train_loader.close() # done with the data
 
