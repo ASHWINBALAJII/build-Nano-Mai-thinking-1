@@ -18,6 +18,7 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 
 try:
     from flash_attn import flash_attn_varlen_func
@@ -292,6 +293,75 @@ class Scheduler:
             self.waiting.remove(req)
         self.kv.free_request(req)
 
+@dataclass
+class AttnMetadata:
+    """
+    one step's batch description , shared by every attention layer
+    q is packed [T, H, D] with no batch dim , these say how it splits into requests ,
+    where each new token's k/v gets written and how to read each request's pages
+
+    per request: q_len = tokens run this step , kv_len = keys after the write (computed + q_len)
+    eg 4 cached + 2 new at positions 4,5 -> q_len 2 , kv_len 6
+    """
+    slot_mapping: torch.Tensor     # [T] flat cache slot for each new token (page * bs + offset)
+    query_start_loc: torch.Tensor  # [B+1] request i owns q[qsl[i]:qsl[i+1]] , eg 3 + 1 + 4 -> [0, 3, 4, 8]
+    cu_seqlens_k: torch.Tensor     # [B+1] prefix sums of kv_len (k stays paged , this is just lengths)
+    block_table: torch.Tensor      # [B, max_blocks] page table rows , padded with the null page 0
+    num_seqs: int
+    max_query_len: int
+    max_seq_len: int
+    query_start_loc_cpu: list[int] # host copies so the torch path doesnt sync the gpu per request
+    seq_lens_cpu: list[int]        # kv_len per request
+
+def torch_ref_attention(q, k_cache, v_cache, meta, scale, window=0):
+    """
+    paged attention , slow but easy to read
+    q: [T, H, D] , k/v_cache: [n_pages, bs, Hkv, D] , window: 0 = global (full causal) ,
+    else local layers only see the last `window` keys (sliding window , 512 for MAI)
+    per request: gather its pages into a dense prefix , build the mask , call sdpa
+    """
+    out = torch.empty_like(q)
+    H, Hkv, bs = q.shape[1], k_cache.shape[2], k_cache.shape[1]
+    qsl, seq_lens = meta.query_start_loc_cpu, meta.seq_lens_cpu
+    for i in range(meta.num_seqs):
+        s, e, kv_len = qsl[i], qsl[i + 1], seq_lens[i]
+        q_len = e - s
+        blocks = meta.block_table[i, : -(-kv_len // bs)].long() # live pages only
+        k = k_cache[blocks].flatten(0, 1)[:kv_len]              # [kv_len, Hkv, D]
+        v = v_cache[blocks].flatten(0, 1)[:kv_len]
+        # gqa , each kv head is shared by H/Hkv query heads
+        k = k.transpose(0, 1).repeat_interleave(H // Hkv, 0)
+        v = v.transpose(0, 1).repeat_interleave(H // Hkv, 0)
+        # this step's queries are the last q_len positions , not 0..q_len-1
+        #   full prefill: square causal , chunked prefill: bottom strip , decode: one row
+        # keys    0  1  2  3  4  5
+        # q@4     T  T  T  T  T  x
+        # q@5     T  T  T  T  T  T
+        q_pos = torch.arange(kv_len - q_len, kv_len, device=q.device)
+        k_pos = torch.arange(kv_len, device=q.device)
+        mask = k_pos[None, :] <= q_pos[:, None]
+        if window:
+            mask &= (q_pos[:, None] - k_pos[None, :]) < window # sliding window , same as the training mask
+        o = F.scaled_dot_product_attention(q[s:e].transpose(0, 1), k, v, attn_mask=mask, scale=scale)
+        out[s:e] = o.transpose(0, 1)
+    return out
+
+def flash_attention(q, k_cache, v_cache, meta, scale, window=0):
+    # same thing with flash attn reading the page table in the kernel
+    # window_size=(left, right) , key j is seen by query i if i - left <= j <= i , so left = window - 1
+    return flash_attn_varlen_func(
+        q, k_cache, v_cache,
+        cu_seqlens_q=meta.query_start_loc, cu_seqlens_k=meta.cu_seqlens_k,
+        max_seqlen_q=meta.max_query_len, max_seqlen_k=meta.max_seq_len,
+        softmax_scale=scale, causal=True, block_table=meta.block_table,
+        window_size=(window - 1, 0) if window else (-1, -1),
+    )
+
+# globals so every attention layer reads the same step's metadata
+ATTENTION_BACKENDS = {"flash_attn": flash_attention, "torch": torch_ref_attention}
+ATTN_META: AttnMetadata | None = None
+ATTN_FN = torch_ref_attention
+
 ### DEMOS ###
 def kv_cache_demo():
     # walks the page manager through chunked prefill , decode , prefix sharing , eviction and running out
@@ -365,12 +435,98 @@ def kv_cache_demo():
     print("\nE: no free pages")
     print("  allocate E +4", mgr.allocate(e, 4), ", nothing changed")
 
+def attention_demo(device):
+    # three requests in one packed step , pages scattered randomly , checked against plain
+    # dense sdpa on each full sequence , for both a global layer and a local (window) layer
+    torch.manual_seed(0)
+    dt = torch.float32 if device == "cpu" else torch.bfloat16
+    H, Hkv, D = 4, 2, 128 # our MAI heads
+    PAGE = 256 if FLASH_ATTN_AVAILABLE and device == "cuda" else 16
+    scale = D ** -0.5
+    spec = [("A  decode", 1, 600), ("B  fresh prompt", 5, 0), ("C  prefill chunk", 40, 700)] # (label, q_len, already cached)
+
+    seq_lens = [q + c for _, q, c in spec]
+    n_pages = [-(-s // PAGE) for s in seq_lens]
+    num_blocks = 1 + sum(n_pages) # page 0 is the null page
+    perm = (torch.randperm(num_blocks - 1) + 1).tolist()
+    kv = torch.zeros(2, num_blocks, PAGE, Hkv, D, device=device, dtype=dt)
+    k_cache, v_cache = kv[0], kv[1]
+
+    block_table = torch.zeros(len(spec), max(n_pages), dtype=torch.int32)
+    q_rows, k_full, v_full, slots, new_k, new_v, taken = [], [], [], [], [], [], 0
+    for i, ((_, q_len, ctx), np_) in enumerate(zip(spec, n_pages)):
+        pages = perm[taken:taken + np_]
+        taken += np_
+        block_table[i, :np_] = torch.tensor(pages, dtype=torch.int32)
+        slot = lambda t: pages[t // PAGE] * PAGE + t % PAGE
+        k_all = torch.randn(ctx + q_len, Hkv, D, device=device, dtype=dt)
+        v_all = torch.randn(ctx + q_len, Hkv, D, device=device, dtype=dt)
+        # the context is already in the cache from earlier steps
+        for t in range(ctx):
+            k_cache.view(-1, Hkv, D)[slot(t)] = k_all[t]
+            v_cache.view(-1, Hkv, D)[slot(t)] = v_all[t]
+        q_rows.append(torch.randn(q_len, H, D, device=device, dtype=dt))
+        new_k.append(k_all[ctx:]); new_v.append(v_all[ctx:])
+        k_full.append(k_all); v_full.append(v_all)
+        slots += [slot(t) for t in range(ctx, ctx + q_len)]
+
+    q = torch.cat(q_rows)
+    slot_mapping = torch.tensor(slots, device=device)
+    qsl, cu_k = [0], [0]
+    for (_, q_len, _), s_ in zip(spec, seq_lens):
+        qsl.append(qsl[-1] + q_len)
+        cu_k.append(cu_k[-1] + s_)
+    meta = AttnMetadata(
+        slot_mapping=slot_mapping,
+        query_start_loc=torch.tensor(qsl, dtype=torch.int32, device=device),
+        cu_seqlens_k=torch.tensor(cu_k, dtype=torch.int32, device=device),
+        block_table=block_table.to(device),
+        num_seqs=len(spec), max_query_len=max(q for _, q, _ in spec),
+        max_seq_len=max(seq_lens), query_start_loc_cpu=qsl, seq_lens_cpu=seq_lens)
+
+    print("one step , three requests , one flat batch of", q.shape[0], "tokens\n")
+    print(f"  {'request':18} {'q_len':>6} {'ctx':>5} {'seq_len':>8}  pages (scattered)")
+    for i, (label, q_len, ctx) in enumerate(spec):
+        print(f"  {label:18} {q_len:>6} {ctx:>5} {seq_lens[i]:>8}  {block_table[i, :n_pages[i]].tolist()}")
+    print(f"\n  query_start_loc {qsl}")
+    print(f"  cu_seqlens_k    {cu_k}")
+    print(f"  slot_mapping    {slots[:6]} ...")
+
+    # the layer writes this step's k/v into the pages , then attends
+    k_cache.view(-1, Hkv, D).index_copy_(0, slot_mapping, torch.cat(new_k))
+    v_cache.view(-1, Hkv, D).index_copy_(0, slot_mapping, torch.cat(new_v))
+
+    for window in (0, 512):
+        out = torch_ref_attention(q, k_cache, v_cache, meta, scale, window)
+        # ground truth: dense sdpa over each request's whole sequence , like training does
+        err = 0.0
+        for i, (_, q_len, ctx) in enumerate(spec):
+            L = ctx + q_len
+            mask = torch.tril(torch.ones(L, L, dtype=torch.bool, device=device))
+            if window:
+                mask &= ~torch.tril(torch.ones(L, L, dtype=torch.bool, device=device), -window)
+            qq = torch.zeros(L, H, D, device=device, dtype=dt)
+            qq[ctx:] = q[qsl[i]:qsl[i + 1]]
+            ref = F.scaled_dot_product_attention(qq.transpose(0, 1), k_full[i].transpose(0, 1), v_full[i].transpose(0, 1),
+                                                 attn_mask=mask, scale=scale, enable_gqa=True).transpose(0, 1)[ctx:]
+            err = max(err, (out[qsl[i]:qsl[i + 1]].float() - ref.float()).abs().max().item())
+        line = f"\n  {'global' if not window else 'local (window 512)':18} paged vs dense max diff: {err:.2e}"
+        if FLASH_ATTN_AVAILABLE and device == "cuda":
+            fa = flash_attention(q, k_cache, v_cache, meta, scale, window)
+            line += f" | flash vs torch max diff: {(fa.float() - out.float()).abs().max().item():.2e}"
+        print(line)
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["kv-demo"])
+    ap.add_argument("command", choices=["kv-demo", "attn-demo"])
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
-    if a.command == "kv-demo": # pure bookkeeping , no model , no gpu
+    if a.command == "kv-demo":   # pure bookkeeping , no model , no gpu
         kv_cache_demo()
+        return
+    if a.command == "attn-demo": # paged attention vs dense , no model weights
+        attention_demo(a.device)
+        return
 
 
 if __name__ == "__main__":
