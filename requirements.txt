@@ -2,3 +2,6 @@ torch>=2.5          # needs enable_gqa in scaled_dot_product_attention
 datasets>=2.18      # streaming slimpajama , state_dict for resuming the stream
 tiktoken            # gpt2 tokenizer
 matplotlib          # scripts/plot_loss.py
+numpy
+fastapi             # src/serve.py http server
+uvicorn

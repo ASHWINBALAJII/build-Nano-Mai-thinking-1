@@ -14,7 +14,13 @@ what changes for MAI vs his qwen/llama:
   - runs on mac (mps / cpu) too with the torch attention , cuda gets flash attn + graphs
 """
 import argparse
+import asyncio
+import json
+import os
+import queue
+import threading
 import time
+import traceback
 import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -842,6 +848,171 @@ class Engine:
                     done[o.request_id] = o
         return [done[r] for r in rids]
 
+### OPENAI STYLE SERVER ###
+class AsyncEngine:
+    """
+    bridges the async web server and the blocking engine. the engine runs in its own
+    thread so web requests never wait on the gpu
+    """
+    def __init__(self, engine: Engine):
+        self.engine = engine
+        # web server drops ("add", rid, (prompt, params)) or ("abort", rid, None) in here
+        self.inbox = queue.Queue()
+        # request id -> (its event loop , its queue) so tokens go back to the right client
+        self.streams: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = {}
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while True:
+            # nothing running = sleep until a message comes , else just drain whatever is there
+            block = not self.engine.has_work()
+            while True:
+                try:
+                    kind, rid, payload = self.inbox.get(block=block)
+                except queue.Empty:
+                    break
+                block = False
+                if kind == "add":
+                    self.engine.add_request(*payload, request_id=rid)
+                else:
+                    self.engine.abort(rid)
+            try:
+                outputs = self.engine.step() # one forward for every running request (continuous batching)
+            except Exception:
+                traceback.print_exc()
+                continue
+            for o in outputs:
+                stream = self.streams.get(o.request_id)
+                if stream is not None:
+                    loop, q = stream
+                    loop.call_soon_threadsafe(q.put_nowait, o) # asyncio isnt thread safe
+    async def generate(self, prompt, params: SamplingParams):
+        # async generator per request , yields outputs as the engine thread makes them
+        rid = uuid.uuid4().hex
+        q: asyncio.Queue = asyncio.Queue()
+        self.streams[rid] = (asyncio.get_running_loop(), q)
+        self.inbox.put(("add", rid, (prompt, params)))
+        finished = False
+        try:
+            while not finished:
+                o = await q.get()
+                finished = o.finished
+                yield o
+        finally:
+            self.streams.pop(rid, None)
+            if not finished: # client left mid generation
+                self.inbox.put(("abort", rid, None))
+
+def chat_prompt(messages):
+    # our model never saw a chat template (pretrained on slimpajama , sft on sst2) ,
+    # so this is just a plain "role: text" transcript that ends where the assistant should talk
+    lines = [f"{m['role']}: {m['content']}" for m in messages]
+    return "\n".join(lines) + "\nassistant:"
+
+def build_app(engine: AsyncEngine, model_name: str):
+    from fastapi import FastAPI
+    from fastapi import Request as HTTPRequest
+    from fastapi.responses import JSONResponse, StreamingResponse
+
+    app = FastAPI()
+    eng = engine.engine
+    defaults = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
+
+    def get(body, key, default):
+        v = body.get(key)
+        return default if v is None else v
+
+    def params_from(body, prompt_len):
+        room = eng.cfg.max_model_len - prompt_len # no max_tokens = use the rest of the context
+        max_tokens = get(body, "max_completion_tokens", get(body, "max_tokens", room))
+        return SamplingParams(
+            temperature=get(body, "temperature", defaults["temperature"]),
+            top_p=get(body, "top_p", defaults["top_p"]),
+            top_k=get(body, "top_k", defaults["top_k"]),
+            max_tokens=min(max_tokens, room),
+            ignore_eos=get(body, "ignore_eos", False),
+        )
+
+    def error(message: str, status: int = 400):
+        return JSONResponse({"error": {"message": message, "type": "invalid_request_error"}},
+                            status_code=status)
+
+    async def respond(prompt, body, chat):
+        # tokenize here so a prompt that doesnt fit gets an error instead of killing the engine thread
+        ids = list(prompt) if isinstance(prompt, list) else eng.encode(prompt)
+        if not 0 < len(ids) < eng.cfg.max_model_len:
+            return error(f"prompt is {len(ids)} tokens, it must be between 1 and "
+                         f"{eng.cfg.max_model_len - 1} (--max-model-len)")
+        params, created = params_from(body, len(ids)), int(time.time())
+        rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex
+
+        def choice(o: Output, text: str) -> dict:
+            if chat:
+                key = "delta" if body.get("stream") else "message"
+                return {"index": 0, key: {"role": "assistant", "content": text},
+                        "finish_reason": o.finish_reason}
+            return {"index": 0, "text": text, "finish_reason": o.finish_reason}
+
+        def usage(o: Output) -> dict:
+            return {
+                "prompt_tokens": o.num_prompt_tokens,
+                "completion_tokens": len(o.token_ids),
+                "total_tokens": o.num_prompt_tokens + len(o.token_ids),
+                "prompt_tokens_details": {"cached_tokens": o.num_cached_tokens},
+            }
+
+        obj = "chat.completion" if chat else "text_completion"
+        if body.get("stream"):
+            async def events():
+                async for o in engine.generate(ids, params):
+                    chunk = {"id": rid, "object": obj + (".chunk" if chat else ""), "created": created,
+                             "model": model_name, "choices": [choice(o, o.delta)]}
+                    if o.finished:
+                        chunk["usage"] = usage(o)
+                    yield f"data: {json.dumps(chunk)}\n\n"
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(events(), media_type="text/event-stream")
+
+        final = None
+        async for o in engine.generate(ids, params):
+            final = o
+        return JSONResponse({
+            "id": rid, "object": obj, "created": created, "model": model_name,
+            "choices": [choice(final, final.text)], "usage": usage(final),
+        })
+
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
+
+    @app.get("/v1/models")
+    async def models():
+        return {"object": "list", "data": [{"id": model_name, "object": "model", "created": 0,
+                                            "owned_by": "tinyserve", "max_model_len": eng.cfg.max_model_len}]}
+
+    @app.get("/metrics")
+    async def metrics():
+        s = eng.scheduler
+        return {"running": len(s.running), "waiting": len(s.waiting), "free_kv_blocks": eng.kv.num_free}
+
+    @app.post("/v1/completions")
+    async def completions(req: HTTPRequest):
+        body = await req.json()
+        return await respond(body["prompt"], body, chat=False)
+
+    @app.post("/v1/chat/completions")
+    async def chat(req: HTTPRequest):
+        body = await req.json()
+        # content can come as a list of parts , keep the text ones
+        messages = [
+            {**m, "content": "".join(p.get("text", "") for p in m["content"] if p.get("type") == "text")}
+            if isinstance(m.get("content"), list) else m
+            for m in body["messages"]
+        ]
+        return await respond(chat_prompt(messages), body, chat=True)
+
+    return app
+
 ### DEMOS ###
 def kv_cache_demo():
     # walks the page manager through chunked prefill , decode , prefix sharing , eviction and running out
@@ -998,8 +1169,9 @@ def attention_demo(device):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["generate", "kv-demo", "attn-demo"])
+    ap.add_argument("command", choices=["serve", "generate", "kv-demo", "attn-demo"])
     ap.add_argument("--model", default="log/latest.pt", help="our checkpoint (latest.pt , sft_model.pt , ppo_model.pt)")
+    ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--prompt", default="The capital of France is")
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--temperature", type=float, default=0.0)
@@ -1032,6 +1204,11 @@ def main():
         out = engine.generate([a.prompt], SamplingParams(temperature=a.temperature, max_tokens=a.max_tokens))[0]
         print(a.prompt + out.text)
         return
+
+    import uvicorn
+    name = os.path.basename(a.model)
+    print(f"[tinyserve] serving {name} on http://localhost:{a.port}")
+    uvicorn.run(build_app(AsyncEngine(engine), name), host="0.0.0.0", port=a.port, log_level="warning")
 
 
 if __name__ == "__main__":
