@@ -281,6 +281,7 @@ if torch.cuda.is_available():
 
 
 import tiktoken
+import time
 
 model = MAI(MAIConfig())
 model.to(device)
@@ -315,12 +316,15 @@ class DataLoaderLite:
         if self.current_position + (B * T + 1) > len(self.tokens):
             self.current_position = 0
         return x, y
-train_loader = DataLoaderLite(B=4, T=32)
+train_loader = DataLoaderLite(B=16, T=1024)
+
+torch.set_float32_matmul_precision('high')   # TF32 for any matmul still running in FP32 (e.g. our FP32 router / lm_head)
 
 
 #optimize
 optimizer=torch.optim.AdamW(model.parameters(),lr=3e-4)
 for i in range(100):
+    t0 = time.time()
     x, y = train_loader.next_batch()
     x, y = x.to(device), y.to(device)
     optimizer.zero_grad()
@@ -329,7 +333,12 @@ for i in range(100):
         logits, loss = model(x, y)
     loss.backward()
     optimizer.step()
-    print(f"step{i}, loss:{loss.item()}")
+    if device == "cuda":
+        torch.cuda.synchronize() # wait for the GPU to finish work
+    t1 = time.time()
+    dt = (t1 - t0)*1000 # time difference in miliseconds
+    tokens_per_sec = (train_loader.B * train_loader.T) / (t1 - t0)
+    print(f"step {i}, loss: {loss.item()}, dt: {dt:.2f}ms, tok/sec: {tokens_per_sec:.2f}")
 
 
 
