@@ -131,6 +131,12 @@ class SparseMoE(nn.Module):                   # Latent MoE
         self.w_up    = nn.Linear(config.d_latent, config.n_embd, bias=False)   # shared expand
         self.w_up.MAI_SCALE_INIT = 1
         self.experts = nn.ModuleList([Expert(config) for _ in range(config.num_experts)])
+        # expert counts summed over the whole global batch (all micro steps)
+        self.register_buffer("counts_acc", torch.zeros(config.num_experts), persistent=False)
+        self.register_buffer("f_global", torch.zeros(config.num_experts), persistent=False)
+    def end_global_batch(self):                        # call once after each optimizer step
+        self.f_global.copy_(self.counts_acc / self.counts_acc.sum().clamp(min=1))
+        self.counts_acc.zero_()
     def forward(self, x):
         B, T, C = x.size()
         gates, indices, probs = self.router(x)         # router sees ORIGINAL x ( that is the actual embedding dim)
@@ -147,7 +153,10 @@ class SparseMoE(nn.Module):                   # Latent MoE
         # GShard global-batch load-balance loss
         counts = torch.zeros(self.num_experts, device=x.device)
         counts.scatter_add_(0, fi.view(-1), torch.ones(fi.numel(), device=x.device))
-        f_i = counts / (N * self.top_k)
+        if self.training:
+            self.counts_acc += counts
+        # f from the last full global batch (current batch isnt done yet) , first step uses this micro batch
+        f_i = torch.where(self.f_global.sum() > 0, self.f_global, counts / (N * self.top_k))
         P_i = probs.view(-1, self.num_experts).mean(0)
         aux = self.num_experts * (f_i * P_i).sum()
         return out, self.aux_alpha * aux
@@ -264,6 +273,11 @@ class MAI(nn.Module):
             total_loss=lm_loss+total_aux  # add aux loss
         return logits,total_loss,total_aux   # returning aux to print it separately
 
+    def end_global_batch(self):
+        for block in self.h:
+            if block.use_moe:
+                block.ffn.end_global_batch()
+
     def configure_optimizers(self, weight_decay, attn_weight_decay, embed_weight_decay, learning_rate, device):
         # start with all of the candidate parameters (that require grad)
         param_dict = {pn: p for pn, p in self.named_parameters()}
@@ -340,7 +354,15 @@ class DataLoaderLite:
         if self.current_position + (B * T + 1) > len(self.tokens):
             self.current_position = 0
         return x, y
-train_loader = DataLoaderLite(B=16, T=1024)
+total_batch_size = 524288 # 2**19, ~0.5M, in number of tokens
+B = 16 # micro batch size
+T = 1024 # sequence length
+assert total_batch_size % (B * T) == 0, "make sure total_batch_size is divisible by B * T"
+grad_accum_steps = total_batch_size // (B * T)
+print(f"total desired batch size: {total_batch_size}")
+print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
+
+train_loader = DataLoaderLite(B=B, T=T)
 
 torch.set_float32_matmul_precision('highest')   # keep router and lm_head in real fp32
 
@@ -366,27 +388,35 @@ def get_lr(it):
 optimizer = model.configure_optimizers(weight_decay=0.1, attn_weight_decay=0.01, embed_weight_decay=0.005, learning_rate=max_lr, device=device)
 for step in range(max_steps):
     t0 = time.time()
-    x, y = train_loader.next_batch()
-    x, y = x.to(device), y.to(device)
     optimizer.zero_grad()
-    device_type = "cuda" if device == "cuda" else "cpu"
-    with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-        logits, loss, aux = model(x, y)
-    loss.backward()
+    loss_accum = 0.0
+    aux_accum = 0.0
+    for micro_step in range(grad_accum_steps):
+        x, y = train_loader.next_batch()
+        x, y = x.to(device), y.to(device)
+        device_type = "cuda" if device == "cuda" else "cpu"
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+            logits, loss, aux = model(x, y)
+        # grads add up on each backward , so scale to get the mean instead of the sum
+        loss = loss / grad_accum_steps
+        loss_accum += loss.detach()
+        aux_accum += aux.detach() / grad_accum_steps
+        loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     # determine and set the learning rate for this iteration
     lr = get_lr(step)
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr
     optimizer.step()
+    model.end_global_batch()
     if device == "cuda":
         torch.cuda.synchronize() # wait for the GPU to finish work
     t1 = time.time()
     dt = t1 - t0 # time difference in seconds
-    tokens_processed = train_loader.B * train_loader.T
+    tokens_processed = train_loader.B * train_loader.T * grad_accum_steps
     tokens_per_sec = tokens_processed / dt
-    aux_v = aux.item()
-    print(f"step {step:4d} | loss: {loss.item() - aux_v:.6f} | aux: {aux_v:.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
+    aux_v = aux_accum.item()
+    print(f"step {step:4d} | loss: {loss_accum.item() - aux_v:.6f} | aux: {aux_v:.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
 
 
 
