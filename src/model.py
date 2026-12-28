@@ -253,8 +253,8 @@ class MAI(nn.Module):
                 torch.nn.init.zeros_(module.weight)          # attention output → 0 at init
             else:
                 torch.nn.init.ones_(module.weight)    
-    def forward(self,idx,targets=None):
-        B,T=idx.size()
+    def hidden(self, idx):
+        # last hidden state (after ln_f) , the reward / value heads for rlhf read this
         tok_emb=self.wte(idx)
         total_aux=torch.zeros((),device=idx.device)
         x=tok_emb
@@ -262,6 +262,10 @@ class MAI(nn.Module):
             x,aux=block(x)
             total_aux=total_aux+aux
         x=self.ln_f(x)
+        return x,total_aux
+
+    def forward(self,idx,targets=None):
+        x,total_aux=self.hidden(idx)
         with torch.autocast(device_type=x.device.type, enabled=False):   # final logits in fp32
             logits=self.lm_head(x.float())
         total_loss=None
@@ -269,6 +273,17 @@ class MAI(nn.Module):
             lm_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
             total_loss=lm_loss+total_aux  # add aux loss
         return logits,total_loss,total_aux   # returning aux to print it separately
+
+    @torch.no_grad()
+    def generate(self, idx, max_new_tokens, generator=None):
+        # plain sampling from the full distribution (no top-k) , like hf generate with top_k=0 , top_p=1
+        # no kv cache yet , fine for the short sst2 sentences
+        for _ in range(max_new_tokens):
+            logits, _, _ = self(idx[:, -self.config.block_size:])
+            probs = F.softmax(logits[:, -1, :], dim=-1)
+            next_tok = torch.multinomial(probs, 1, generator=generator)
+            idx = torch.cat((idx, next_tok), dim=1)
+        return idx
 
     def end_global_batch(self):
         for block in self.h:
