@@ -1,5 +1,6 @@
 from torch import topk
 import math
+import inspect
 import torch
 from torch import device
 import torch.nn as nn
@@ -53,7 +54,7 @@ class GQA(nn.Module):
 
     # sliding-window mask (local) or full-causal mask (global)
  
-    # global layers use is_causal=True, so only local layers keep a (bool, True = attend) mask
+    # only local layers need a mask , global ones just use is_causal
     if is_local:
       causal = torch.tril(torch.ones(config.block_size, config.block_size))
       mask = causal - torch.tril(torch.ones(config.block_size, config.block_size), -config.window_size)
@@ -78,9 +79,9 @@ class GQA(nn.Module):
       q = self.rope(q)
       k = self.rope(k)                               
 
-    if self.is_local:                                # sliding window 512
+    if self.is_local:                                # sliding window
       y = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias[:, :, :T, :T], enable_gqa=True)
-    else:                                            # full causal -> flash attention
+    else:                                            # full causal , flash attention
       y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
 
     y = y.transpose(1, 2).contiguous().view(B, T, self.n_head * self.head_dim)
@@ -115,7 +116,7 @@ class Router(nn.Module):                      # softmax gating on the ORIGINaL r
         self.top_k, self.num_experts = config.top_k, config.num_experts
         self.gate = nn.Linear(config.n_embd, config.num_experts, bias=False)
     def forward(self, x):
-        with torch.autocast(device_type=x.device.type, enabled=False):   # paper 2.6.3: router logits in FP32
+        with torch.autocast(device_type=x.device.type, enabled=False):   # router logits in fp32 like paper
             probs = F.softmax(self.gate(x.float()), dim=-1)
         top_probs, top_idx = torch.topk(probs, self.top_k, dim=-1)
         top_probs = top_probs / top_probs.sum(dim=-1, keepdim=True)   # renormalize chosen gates
@@ -137,10 +138,9 @@ class SparseMoE(nn.Module):                   # Latent MoE
         fl = latent.view(-1, latent.size(-1))
         fg, fi = gates.view(-1, self.top_k), indices.view(-1, self.top_k)
         N = fi.size(0)
-        # static shapes for torch.compile: every expert runs on every token, unchosen experts get gate 0
-        # (same math as dispatching only to chosen experts, still dropless; costs E/top_k x expert FLOPs)
-        w = torch.zeros(N, self.num_experts, device=x.device, dtype=torch.float32).scatter(1, fi, fg.float())   # (N, E)
-        out = torch.zeros_like(fl, dtype=torch.float32)  # combine in FP32 (paper 2.6.3)
+        # every expert runs on every token , unchosen ones get gate 0 so torch.compile doesnt break the graph
+        w = torch.zeros(N, self.num_experts, device=x.device, dtype=torch.float32).scatter(1, fi, fg.float())
+        out = torch.zeros_like(fl, dtype=torch.float32)  # combine in fp32
         for i, expert in enumerate(self.experts):
             out = out + expert(fl).float() * w[:, i:i+1]
         out = self.w_up(out.view(B, T, -1))            # expand -> (B, T, n_embd)
@@ -188,7 +188,7 @@ class MAIConfig:
     n_layer:     int = 12          # L — must be a multiple of 6
 
     block_size:  int = 1024
-    vocab_size:  int = 50304       # GPT-2 tiktoken 50257 padded to a nice number; paper: 200019 (o200k_base)
+    vocab_size:  int = 50304       # gpt2 tiktoken padded to a nice number (paper 200019)
 
 
     head_dim:    int = 128
@@ -201,10 +201,10 @@ class MAIConfig:
     aux_alpha: float = 0.01
     dropout: float = 0.15
 
-    # width set independently of depth (nano ~55.7M total); 0 = derive from L like the paper
+    # width not tied to L anymore , set 0 to get the paper formula back
     n_embd:      int = 512
     n_head:      int = 4
-    #derived from n_embd (filled automatically)
+    #derived from n_embd (filled automatically) 
     dense_ffn:   int = 0
     d_latent:    int = 0
     expert_ffn:  int = 0
@@ -212,9 +212,9 @@ class MAIConfig:
     def __post_init__(self):
         assert self.n_layer % 6 == 0, "L must be a multiple of 6 (last layer must be global)"
         if self.n_embd == 0:
-            self.n_embd = self.n_layer * 256 // 3     # paper: D = L * 256/3
+            self.n_embd = self.n_layer * 256 // 3     # D = L * 256/3
         if self.n_head == 0:
-            self.n_head = 8 * round(self.n_layer/8)   # paper: round L to nearest 8
+            self.n_head = 8 * round(self.n_layer/8)   # round L up to nearest 8
         D = self.n_embd
         self.dense_ffn  = 2 * D                  # dense FFN expands 2x  (module does //2)
         self.d_latent   = D // 2                 # Latent MoE: 2x compression
@@ -256,13 +256,37 @@ class MAI(nn.Module):
             x,aux=block(x)
             total_aux=total_aux+aux
         x=self.ln_f(x)
-        with torch.autocast(device_type=x.device.type, enabled=False):   # paper 2.6.3: final logits in FP32
+        with torch.autocast(device_type=x.device.type, enabled=False):   # final logits in fp32
             logits=self.lm_head(x.float())
         total_loss=None
         if targets is not None:
             lm_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
             total_loss=lm_loss+total_aux  # add aux loss
-        return logits,total_loss,total_aux   # aux returned so train loop can log it separately
+        return logits,total_loss,total_aux   # returning aux to print it separately
+
+    def configure_optimizers(self, weight_decay, attn_weight_decay, embed_weight_decay, learning_rate, device):
+        # start with all of the candidate parameters (that require grad)
+        param_dict = {pn: p for pn, p in self.named_parameters()}
+        param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
+        # wd 0.1 for weights , 0.01 for attention , 0.005 for embedding , norms dont decay
+        embed_params   = [p for n, p in param_dict.items() if n == 'wte.weight']
+        attn_params    = [p for n, p in param_dict.items() if p.dim() >= 2 and '.attn.' in n]
+        decay_params   = [p for n, p in param_dict.items() if p.dim() >= 2 and '.attn.' not in n and n != 'wte.weight']
+        nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
+        optim_groups = [
+            {'params': decay_params,   'weight_decay': weight_decay},
+            {'params': attn_params,    'weight_decay': attn_weight_decay},
+            {'params': embed_params,   'weight_decay': embed_weight_decay},
+            {'params': nodecay_params, 'weight_decay': 0.0}
+        ]
+        for name, g in zip(["decayed", "attention", "embedding", "non-decayed"], optim_groups):
+            print(f"num {name} parameter tensors: {len(g['params'])}, with {sum(p.numel() for p in g['params']):,} parameters (wd {g['weight_decay']})")
+        # Create AdamW optimizer and use the fused version if it is available
+        fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
+        use_fused = fused_available and 'cuda' in device
+        print(f"using fused AdamW: {use_fused}")
+        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.95, 0.925), eps=1e-8, fused=use_fused)
+        return optimizer
 
     
 
@@ -318,12 +342,12 @@ class DataLoaderLite:
         return x, y
 train_loader = DataLoaderLite(B=16, T=1024)
 
-torch.set_float32_matmul_precision('highest')   # true FP32 for the FP32 router / lm_head matmuls (paper 2.6.3), bf16 autocast covers the rest
+torch.set_float32_matmul_precision('highest')   # keep router and lm_head in real fp32
 
 
-max_lr = 2e-4            # paper 2.6.2 peak
-min_lr = max_lr * 0.1    # paper: 2e-5, final-to-peak ratio 0.1
-warmup_steps = 10        # placeholder; paper warms up ~12B tokens, set from token budget once data is streamed
+max_lr = 2e-4
+min_lr = max_lr * 0.1    # paper decays only to 0.1x
+warmup_steps = 10        # will change once slimpajama is in
 max_steps = 100
 def get_lr(it):
     # 1) linear warmup for warmup_iters steps
@@ -339,7 +363,7 @@ def get_lr(it):
     return min_lr + coeff * (max_lr - min_lr)
 
 #optimize
-optimizer = torch.optim.AdamW(model.parameters(), lr=max_lr, betas=(0.95, 0.925), eps=1e-8)   # paper 2.6.2
+optimizer = model.configure_optimizers(weight_decay=0.1, attn_weight_decay=0.01, embed_weight_decay=0.005, learning_rate=max_lr, device=device)
 for step in range(max_steps):
     t0 = time.time()
     x, y = train_loader.next_batch()
@@ -349,7 +373,7 @@ for step in range(max_steps):
     with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
         logits, loss, aux = model(x, y)
     loss.backward()
-    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)   # paper: global grad norm clipped to 1.0
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     # determine and set the learning rate for this iteration
     lr = get_lr(step)
     for param_group in optimizer.param_groups:
