@@ -15,9 +15,11 @@ what changes for MAI vs his qwen/llama:
 """
 import argparse
 import asyncio
+import gc
 import json
 import os
 import queue
+import random
 import threading
 import time
 import traceback
@@ -1167,9 +1169,164 @@ def attention_demo(device):
             line += f" | flash vs torch max diff: {(fa.float() - out.float()).abs().max().item():.2e}"
         print(line)
 
+### BENCHMARK ###
+def build_shared_prefix(enc, alpaca, num_tokens: int, seed: int) -> str:
+    # a long system prompt every request starts with , made of alpaca examples until its long enough
+    # answers dont matter here , its just an easy way to exercise the prefix cache
+    rng = random.Random(seed + 1)
+    text = ("You are a helpful assistant. Answer the user's request directly and "
+            "concisely. Here are some examples of good answers:\n")
+    while len(enc.encode_ordinary(text)) < num_tokens:
+        x = alpaca[rng.randrange(len(alpaca))]
+        text += f"\n### Request\n{x['instruction']} {x['input'] or ''}".rstrip() + f"\n### Answer\n{x['output']}\n"
+    return text
+
+def load_benchmark_prompts(enc, num_prompts: int, edges: list[int], seed: int, prefix_tokens: int = 0):
+    # real instructions from alpaca + dolly , picked equally from each length bin
+    from datasets import load_dataset
+    alpaca = load_dataset("tatsu-lab/alpaca", split="train")
+    dolly = load_dataset("databricks/databricks-dolly-15k", split="train")
+    texts = ([x["instruction"] + (x["input"] or "") for x in alpaca]
+             + [x["instruction"] + " " + (x["context"] or "") for x in dolly])
+    # our model is a base model , no chat template , just eot + text like pretraining
+    encode = lambda ts, system="": [[enc.eot_token] + enc.encode_ordinary(system + "\n\n" + t if system else t) for t in ts]
+    lens = [len(p) for p in encode(texts)]
+    names = ["short", "medium", "long", "xlong"][:len(edges) - 1]
+    by_bin = {name: [i for i, n in enumerate(lens) if lo <= n < hi] for name, lo, hi in zip(names, edges, edges[1:])}
+    rng = random.Random(seed)
+    per_bin = [num_prompts // len(names) + (i < num_prompts % len(names)) for i in range(len(names))]
+    picked = []
+    for name, k in zip(names, per_bin):
+        assert len(by_bin[name]) >= k, f"bin {name} only has {len(by_bin[name])} prompts"
+        picked += [(name, i) for i in rng.sample(by_bin[name], k)]
+    rng.shuffle(picked)
+    system = build_shared_prefix(enc, alpaca, prefix_tokens, seed) if prefix_tokens else ""
+    return [b for b, _ in picked], encode([texts[i] for _, i in picked], system), names
+
+@torch.inference_mode()
+def static_generate(model, prompts: list[list[int]], max_tokens: int, batch_size: int,
+                    stop_id: int, ignore_eos: bool, device: str):
+    """
+    the plain way , what our ppo / sampling does today: fixed batches in arrival order ,
+    every step reruns the whole sequence (no kv cache) and a batch only finishes when its
+    slowest row does , so a short request next to a long one waits for it
+    right padding works since attention is causal , each row reads its logits at its own last token
+    """
+    n_out, done_at = [0] * len(prompts), [0.0] * len(prompts)
+    t0 = time.perf_counter()
+    for i in range(0, len(prompts), batch_size):
+        rows = [list(p) for p in prompts[i:i + batch_size]]
+        L0 = [len(r) for r in rows]
+        alive = [True] * len(rows)
+        for _ in range(max_tokens):
+            L = max(len(r) for r in rows)
+            x = torch.full((len(rows), L), stop_id, dtype=torch.long)
+            for j, r in enumerate(rows):
+                x[j, :len(r)] = torch.tensor(r)
+            with torch.autocast(device_type=device, dtype=torch.bfloat16):
+                logits, _, _ = model(x.to(device))
+            nxt = logits[torch.arange(len(rows)), torch.tensor([len(r) - 1 for r in rows])].argmax(-1).tolist()
+            for j, tok in enumerate(nxt):
+                if alive[j]:
+                    rows[j].append(tok)
+                    if tok == stop_id and not ignore_eos:
+                        alive[j] = False
+            if not any(alive):
+                break
+        if device == "cuda":
+            torch.cuda.synchronize()
+        t = time.perf_counter() - t0
+        for j, r in enumerate(rows):
+            n_out[i + j], done_at[i + j] = len(r) - L0[j], t
+    return n_out, done_at
+
+def tinyserve_generate(engine: Engine, prompts: list[list[int]], max_tokens: int, ignore_eos: bool):
+    # same prompts all handed over at once , continuous batching lets each request leave as soon as its done
+    params = SamplingParams(temperature=0.0, max_tokens=max_tokens, ignore_eos=ignore_eos)
+    rids = [engine.add_request(p, params) for p in prompts]
+    done: dict[str, tuple[int, float, int]] = {}
+    t0 = time.perf_counter()
+    while engine.has_work():
+        for o in engine.step():
+            if o.finished:
+                done[o.request_id] = (len(o.token_ids), time.perf_counter() - t0, o.num_cached_tokens)
+    return [done[r][0] for r in rids], [done[r][1] for r in rids], [done[r][2] for r in rids]
+
+def benchmark(a, cfg_kwargs):
+    """
+    real prompts (equal per length bin) , all starting with the same system prompt , all there at t=0 ,
+    greedy , stop at eot or max_tokens. three runs on the same weights and prompts:
+        static (no kv cache):        fixed padded batches , full recompute every step
+        tinyserve (no prefix cache): continuous batching over a paged kv cache , chunked prefill , cuda graphs
+        tinyserve (prefix cache):    same , but the shared system prompt is computed once and reused
+    """
+    import pandas as pd
+    from model import MAI
+    enc = tiktoken.get_encoding("gpt2")
+    edges = [int(x) for x in a.bench_bins.split(",")]
+    bins, prompts, names = load_benchmark_prompts(enc, a.bench_num_prompts, edges, a.seed, a.bench_prefix_tokens)
+    n, total_in = len(prompts), sum(map(len, prompts))
+    print(f"[bench] {n} prompts, {total_in:,} prompt tokens, max_tokens={a.bench_max_tokens}, "
+          f"{'ignore_eos' if a.ignore_eos else 'stop at eot'}, shared system prompt of ~{a.bench_prefix_tokens} tokens")
+    for name, lo, hi in zip(names, edges, edges[1:]):
+        lens = [len(p) for b, p in zip(bins, prompts) if b == name]
+        print(f"  {name:6} [{lo:>4}, {hi:>4}) tokens: {len(lens):3d} prompts, mean {sum(lens) / len(lens):6.1f} tokens (with system prompt)")
+    assert max(map(len, prompts)) + a.bench_max_tokens <= a.max_model_len, "prompts + max tokens dont fit max_model_len"
+
+    results = {}
+    cfg = Config(**cfg_kwargs)
+    # 1. the plain way , our MAI from model.py in fp32 weights + bf16 autocast like training
+    print(f"\n[bench] static batches of {a.bench_static_batch_size}, no kv cache ...", flush=True)
+    ck = torch.load(a.model, map_location="cpu", weights_only=False)
+    sd = ck['model']
+    if any(k.startswith('llm.') for k in sd):
+        sd = {k[4:]: v for k, v in sd.items() if k.startswith('llm.')}
+    model = MAI(MAIConfig(**ck['config']))
+    model.load_state_dict(sd)
+    model.to(cfg.device).eval()
+    static_generate(model, prompts[:2], 2, 2, enc.eot_token, a.ignore_eos, cfg.device) # warm up
+    t = time.perf_counter()
+    n_out, done_at = static_generate(model, prompts, a.bench_max_tokens, a.bench_static_batch_size,
+                                     enc.eot_token, a.ignore_eos, cfg.device)
+    results["static, no kv cache"] = (time.perf_counter() - t, n_out, done_at, [0] * n)
+    del model, ck, sd
+    gc.collect()
+    if cfg.device == "cuda":
+        torch.cuda.empty_cache()
+
+    # 2. ours , without and then with prefix caching
+    for caching in (False, True):
+        name = f"tinyserve ({'prefix cache' if caching else 'no prefix cache'})"
+        print(f"[bench] {name} ...", flush=True)
+        engine = Engine(Config(**{**cfg_kwargs, "enable_prefix_caching": caching}))
+        # warm up on something unrelated so the system prompt isnt already cached when the clock starts
+        engine.generate([engine.encode("Warm up.")] * 2, SamplingParams(temperature=0.0, max_tokens=4))
+        t = time.perf_counter()
+        n_out, done_at, cached = tinyserve_generate(engine, prompts, a.bench_max_tokens, a.ignore_eos)
+        results[name] = (time.perf_counter() - t, n_out, done_at, cached)
+        del engine
+        gc.collect()
+        if cfg.device == "cuda":
+            torch.cuda.empty_cache()
+
+    df = pd.DataFrame({
+        name: {
+            "wall s": wall,
+            "req/s": n / wall,
+            "out tok/s": sum(n_out) / wall,
+            "all tok/s": (total_in + sum(n_out)) / wall,
+            "p50 done s": np.percentile(done_at, 50),
+            "p90 done s": np.percentile(done_at, 90),
+            "cached %": 100 * sum(cached) / total_in,
+        }
+        for name, (wall, n_out, done_at, cached) in results.items()
+    }).T
+    print()
+    print(df.round(2).to_string())
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["serve", "generate", "kv-demo", "attn-demo"])
+    ap.add_argument("command", choices=["serve", "generate", "kv-demo", "attn-demo", "bench"])
     ap.add_argument("--model", default="log/latest.pt", help="our checkpoint (latest.pt , sft_model.pt , ppo_model.pt)")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--prompt", default="The capital of France is")
@@ -1185,6 +1342,14 @@ def main():
     ap.add_argument("--no-prefix-caching", action="store_true")
     ap.add_argument("--device", default="")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--bench-num-prompts", type=int, default=100)
+    ap.add_argument("--bench-bins", default="1,64,256,512",
+                    help="prompt length bin edges in tokens , prompts are split equally across bins")
+    ap.add_argument("--bench-max-tokens", type=int, default=256)
+    ap.add_argument("--bench-static-batch-size", type=int, default=16)
+    ap.add_argument("--ignore-eos", action="store_true", help="bench: every request makes exactly --bench-max-tokens")
+    ap.add_argument("--bench-prefix-tokens", type=int, default=128,
+                    help="bench: length of the system prompt every request shares (0 = none)")
     a = ap.parse_args()
     if a.command == "kv-demo":   # pure bookkeeping , no model , no gpu
         kv_cache_demo()
@@ -1193,13 +1358,16 @@ def main():
         attention_demo(a.device or ("cuda" if torch.cuda.is_available() else "cpu"))
         return
 
-    cfg = Config(model=a.model, attention_backend=a.attention_backend,
-                 max_model_len=a.max_model_len, max_num_seqs=a.max_num_seqs,
-                 max_num_batched_tokens=a.max_num_batched_tokens,
-                 gpu_memory_utilization=a.gpu_memory_utilization, num_kv_blocks=a.num_kv_blocks,
-                 use_cuda_graphs=not a.no_cuda_graphs,
-                 enable_prefix_caching=not a.no_prefix_caching, device=a.device, seed=a.seed)
-    engine = Engine(cfg)
+    cfg_kwargs = dict(model=a.model, attention_backend=a.attention_backend,
+                      max_model_len=a.max_model_len, max_num_seqs=a.max_num_seqs,
+                      max_num_batched_tokens=a.max_num_batched_tokens,
+                      gpu_memory_utilization=a.gpu_memory_utilization, num_kv_blocks=a.num_kv_blocks,
+                      use_cuda_graphs=not a.no_cuda_graphs,
+                      enable_prefix_caching=not a.no_prefix_caching, device=a.device, seed=a.seed)
+    if a.command == "bench": # tinyserve vs static batching , offline
+        benchmark(a, cfg_kwargs)
+        return
+    engine = Engine(Config(**cfg_kwargs))
     if a.command == "generate":
         out = engine.generate([a.prompt], SamplingParams(temperature=a.temperature, max_tokens=a.max_tokens))[0]
         print(a.prompt + out.text)
