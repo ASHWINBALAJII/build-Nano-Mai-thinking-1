@@ -278,7 +278,6 @@ if torch.cuda.is_available():
 import tiktoken
 
 model = MAI(MAIConfig())
-model.eval()
 model.to(device)
 model = torch.compile(model)
 
@@ -334,6 +333,7 @@ max_length = 100
 
 
 
+model.eval()
 torch.manual_seed(42)
 if device == "cuda":
     torch.cuda.manual_seed(42)
