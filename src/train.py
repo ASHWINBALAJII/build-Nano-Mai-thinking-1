@@ -53,9 +53,13 @@ class GQA(nn.Module):
 
     # sliding-window mask (local) or full-causal mask (global)
  
-    causal = torch.tril(torch.ones(config.block_size, config.block_size))
-    mask = causal - torch.tril(torch.ones(config.block_size, config.block_size), -config.window_size) if is_local else causal
-    self.register_buffer("bias", mask.view(1, 1, config.block_size, config.block_size))
+    # global layers use is_causal=True, so only local layers keep a (bool, True = attend) mask
+    if is_local:
+      causal = torch.tril(torch.ones(config.block_size, config.block_size))
+      mask = causal - torch.tril(torch.ones(config.block_size, config.block_size), -config.window_size)
+      self.register_buffer("bias", mask.bool().view(1, 1, config.block_size, config.block_size), persistent=False)
+    else:
+      self.bias = None
 
   def forward(self, x):
     B, T, C = x.size()
@@ -74,14 +78,10 @@ class GQA(nn.Module):
       q = self.rope(q)
       k = self.rope(k)                               
 
-    heads_per_group = self.n_head // self.n_kv_head
-    k = k.repeat_interleave(heads_per_group, dim=1)  # (B, nh, T, hs)
-    v = v.repeat_interleave(heads_per_group, dim=1)
-
-    att = q @ k.transpose(-2, -1) * (1.0 / math.sqrt(self.head_dim))
-    att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float('-inf'))
-    att = F.softmax(att, dim=-1)
-    y = att @ v                                      # (B, nh, T, hs)
+    if self.is_local:                                # sliding window 512
+      y = F.scaled_dot_product_attention(q, k, v, attn_mask=self.bias[:, :, :T, :T], enable_gqa=True)
+    else:                                            # full causal -> flash attention
+      y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
 
     y = y.transpose(1, 2).contiguous().view(B, T, self.n_head * self.head_dim)
     y = self.c_proj(y)
