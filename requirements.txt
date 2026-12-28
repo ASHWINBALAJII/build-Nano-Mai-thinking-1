@@ -1,13 +1,4 @@
-# Core modelling / training
-torch>=2.4          # runs on Colab GPU; CPU wheel used locally for unit tests
-numpy
-einops
-
-# Data + tokenizer
-datasets            # streaming SlimPajama-6B (DKYoon/SlimPajama-6B)
-tokenizers          # train the small ~16k BPE
-tqdm
-pyyaml
-
-# Remote Colab GPU from the terminal (macOS/Linux only)
-google-colab-cli
+torch>=2.5          # needs enable_gqa in scaled_dot_product_attention
+datasets>=2.18      # streaming slimpajama , state_dict for resuming the stream
+tiktoken            # gpt2 tokenizer
+matplotlib          # scripts/plot_loss.py
