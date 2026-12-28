@@ -262,7 +262,7 @@ class MAI(nn.Module):
         if targets is not None:
             lm_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
             total_loss=lm_loss+total_aux  # add aux loss
-        return logits,total_loss 
+        return logits,total_loss,total_aux   # aux returned so train loop can log it separately
 
     
 
@@ -330,15 +330,17 @@ for i in range(100):
     optimizer.zero_grad()
     device_type = "cuda" if device == "cuda" else "cpu"
     with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-        logits, loss = model(x, y)
+        logits, loss, aux = model(x, y)
     loss.backward()
     optimizer.step()
     if device == "cuda":
         torch.cuda.synchronize() # wait for the GPU to finish work
     t1 = time.time()
-    dt = (t1 - t0)*1000 # time difference in miliseconds
-    tokens_per_sec = (train_loader.B * train_loader.T) / (t1 - t0)
-    print(f"step {i}, loss: {loss.item()}, dt: {dt:.2f}ms, tok/sec: {tokens_per_sec:.2f}")
+    dt = t1 - t0 # time difference in seconds
+    tokens_processed = train_loader.B * train_loader.T
+    tokens_per_sec = tokens_processed / dt
+    aux_v = aux.item()
+    print(f"step {i:4d} | loss: {loss.item() - aux_v:.6f} | aux: {aux_v:.6f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
 
 
 
@@ -354,7 +356,7 @@ if device == "cuda":
 
 while x.size(1) < max_length:
     with torch.no_grad():
-        logits, _ = model(x)
+        logits, _, _ = model(x)
         logits = logits[:, -1, :]
         probs = F.softmax(logits, dim=-1)
         topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)
