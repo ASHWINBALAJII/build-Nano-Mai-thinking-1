@@ -14,9 +14,13 @@ what changes for MAI vs his qwen/llama:
   - runs on mac (mps / cpu) too with the torch attention , cuda gets flash attn + graphs
 """
 import argparse
+import time
+import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 
+import numpy as np
+import tiktoken
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -494,12 +498,13 @@ class Model(nn.Module):
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
         self.wte.weight = self.lm_head.weight # tied
         # rope table by absolute position , same as training (cat(freqs, freqs) + rotate_half)
-        D = config.head_dim
-        inv_freq = 1.0 / (config.rope_base ** (torch.arange(0, D, 2, dtype=torch.float64) / D))
-        freqs = torch.outer(torch.arange(max_position, dtype=torch.float64), inv_freq)
+        # built on cpu in float64 (mps has no float64) then moved over
+        D, dev = config.head_dim, self.wte.weight.device
+        inv_freq = 1.0 / (config.rope_base ** (torch.arange(0, D, 2, dtype=torch.float64, device="cpu") / D))
+        freqs = torch.outer(torch.arange(max_position, dtype=torch.float64, device="cpu"), inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
-        self.register_buffer("cos", emb.cos().float(), persistent=False)
-        self.register_buffer("sin", emb.sin().float(), persistent=False)
+        self.register_buffer("cos", emb.cos().float().to(dev), persistent=False)
+        self.register_buffer("sin", emb.sin().float().to(dev), persistent=False)
         self.lm_head_fp32 = None # filled after loading , final logits in fp32 like training
 
     def forward(self, input_ids, positions):
@@ -557,6 +562,285 @@ def sample(logits, params: list[SamplingParams]):
     sampled = (probs.log() + gumbel).argmax(-1)
     is_greedy = torch.tensor([p.temperature == 0 for p in params], device=dev)
     return torch.where(is_greedy, greedy, sampled).tolist()
+
+### MAIN RUNNER ###
+class ModelRunner:
+    """
+    turns the scheduler's plan into tensors and runs the model
+    eg block_size 16 , A decoding at position 37 with pages [7, 3, 12] , B a new 5 token prompt on page [5]:
+        input_ids       [a37, b0, b1, b2, b3, b4]   one flat batch , no padding
+        positions       [37, 0, 1, 2, 3, 4]
+        query_start_loc [0, 1, 6]
+        seq_lens        [38, 5]
+        block_table     [[7, 3, 12], [5, 0, 0]]
+        slot_mapping    [197, 80, 81, 82, 83, 84]   12*16 + 37%16 = 197
+        logit rows      [0, 5]                      last token of each request
+
+    cuda graphs: a decode step of a small model is hundreds of tiny kernels and launching them
+    from python costs more than running them. we record the decode forward once per batch size
+    and replay it with one call. graphs bake in memory addresses so every input lives in a
+    persistent buffer we overwrite each step , batches get padded up to the captured size
+    (padding rows point at the null page 0). only decode is captured , prefill runs eager
+    """
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        torch.manual_seed(cfg.seed)
+        self.device = cfg.device
+        self.model = load_model(cfg.model, cfg.dtype, cfg.max_model_len, cfg.device)
+        mc = self.model.config
+        self.Hkv, self.D, self.num_layers = mc.n_kv_head, mc.head_dim, mc.n_layer
+
+        global ATTN_FN
+        ATTN_FN = ATTENTION_BACKENDS[cfg.attention_backend]
+
+        self.max_blocks_per_seq = -(-cfg.max_model_len // cfg.block_size)
+        # persistent buffers , fixed addresses for the cuda graphs
+        N, S = cfg.max_num_batched_tokens, cfg.max_num_seqs
+        z = lambda *shape, dt=torch.int32: torch.zeros(*shape, dtype=dt, device=self.device)
+        self.input_ids, self.positions = z(N, dt=torch.int64), z(N, dt=torch.int64)
+        self.slot_mapping = z(N, dt=torch.int64)
+        self.query_start_loc, self.cu_seqlens_k = z(S + 1), z(S + 1)
+        self.block_table = z(S, self.max_blocks_per_seq)
+        self.graphs: dict[int, tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
+
+    @torch.inference_mode()
+    def allocate_kv_cache(self):
+        """
+        on cuda: run the biggest batch with no cache , measure peak memory and give whatever
+        is left (up to gpu_memory_utilization) to the kv cache. on mac/cpu: num_kv_blocks
+        """
+        global ATTN_META
+        ATTN_META = None
+        # bytes for one page across every layer: k and v * layers * tokens/page * kv heads * head dim * bytes
+        bytes_per_block = 2 * self.num_layers * self.cfg.block_size * self.Hkv * self.D * self.cfg.dtype.itemsize
+        if self.cfg.num_kv_blocks:
+            num_blocks = self.cfg.num_kv_blocks
+        else:
+            torch.cuda.reset_peak_memory_stats()
+            n = self.cfg.max_num_batched_tokens
+            h = self.model(self.input_ids[:n], self.positions[:n])
+            self.model.logits(h[: self.cfg.max_num_seqs]).softmax(-1)
+            del h
+            peak = torch.cuda.max_memory_allocated()
+            free, total = torch.cuda.mem_get_info()
+            other = total - free - torch.cuda.memory_reserved() # memory other processes hold
+            budget = total * self.cfg.gpu_memory_utilization - other - peak
+            # never more than every seq slot filled to max_model_len , plus the null page
+            num_blocks = min(int(budget // bytes_per_block),
+                             self.cfg.max_num_seqs * self.max_blocks_per_seq + 1)
+        assert (num_blocks - 1) * self.cfg.block_size >= self.cfg.max_model_len, \
+            "not enough kv cache for even one max_model_len sequence"
+        # one tensor per layer [k|v, page, offset, kv head, dim] , same page ids in every layer
+        for block in self.model.h:
+            block.attn.kv_cache = torch.zeros(2, num_blocks, self.cfg.block_size, self.Hkv, self.D,
+                                              dtype=self.cfg.dtype, device=self.device)
+        print(f"[tinyserve] KV cache: {num_blocks} blocks x {self.cfg.block_size} tokens = "
+              f"{num_blocks * self.cfg.block_size:,} tokens ({num_blocks * bytes_per_block / 2**30:.2f} GB)")
+        return num_blocks
+
+    def _prepare(self, batch: list[ScheduledRequest], pad_to: int = 0, for_graph: bool = False):
+        """
+        packs this step into the persistent buffers , addresses never change so graphs can replay
+        pad_to > len(batch): decode graphs are captured at fixed sizes , so a smaller live batch
+        gets dummy 1 token rows (token 0 , position 0 , slot 0 = null page) that are never sampled
+        prefill / mixed batches go eager with pad_to=0
+        """
+        bs = self.cfg.block_size
+        ids, pos, slots, logit_rows = [], [], [], []
+        qsl, seq_lens = [0], []
+        bt = np.zeros((max(len(batch), pad_to), self.max_blocks_per_seq), dtype=np.int32)
+        for i, s in enumerate(batch):
+            start, n = s.num_computed, s.num_new
+            p = np.arange(start, start + n)              # absolute positions
+            blocks = np.asarray(s.req.block_ids)
+            ids.extend(s.req.token_ids[start:start + n])
+            pos.extend(p.tolist())
+            slots.extend((blocks[p // bs] * bs + p % bs).tolist()) # where each new token's k/v goes
+            qsl.append(qsl[-1] + n)
+            seq_lens.append(start + n)
+            bt[i, : len(blocks)] = blocks
+            logit_rows.append(qsl[-1] - 1)               # sample from the last token of each request
+        for _ in range(len(batch), pad_to):
+            ids.append(0), pos.append(0), slots.append(0)
+            qsl.append(qsl[-1] + 1), seq_lens.append(1)
+
+        T, B = len(ids), len(seq_lens)
+        self.input_ids[:T].copy_(torch.tensor(ids))
+        self.positions[:T].copy_(torch.tensor(pos))
+        self.slot_mapping[:T].copy_(torch.tensor(slots))
+        self.query_start_loc[: B + 1].copy_(torch.tensor(qsl))
+        self.cu_seqlens_k[: B + 1].copy_(torch.tensor([0] + np.cumsum(seq_lens).tolist()))
+        self.block_table[:B].copy_(torch.from_numpy(bt))
+        meta = AttnMetadata(
+            self.slot_mapping[:T], self.query_start_loc[: B + 1], self.cu_seqlens_k[: B + 1],
+            self.block_table[:B], B,
+            max(s.num_new for s in batch) if batch else 1,
+            self.cfg.max_model_len if for_graph else max(seq_lens),
+            qsl, seq_lens,
+        )
+        return T, meta, logit_rows
+
+    def graph_sizes(self):
+        # decode buckets , fine at the bottom where small batches are common , then every 8
+        sizes = [1, 2, 4] + list(range(8, self.cfg.max_num_seqs + 1, 8))
+        return [s for s in sizes if s <= self.cfg.max_num_seqs]
+
+    @torch.inference_mode()
+    def capture_cuda_graphs(self):
+        """
+        a graph records kernel launches and the buffer addresses they use. the first call of
+        an op pays for workspaces so we run once to warm up , then capture the second call.
+        moe runs every expert while capturing since a graph needs fixed shapes
+        """
+        global ATTN_META, MOE_DENSE
+        t = time.time()
+        pool = torch.cuda.graph_pool_handle() # one shared pool , pay ~max of the peaks not the sum
+        MOE_DENSE = True
+        for bsz in reversed(self.graph_sizes()): # biggest first so the rest fit in its pool
+            T, meta, _ = self._prepare([], pad_to=bsz, for_graph=True)
+            ATTN_META = meta
+            self.model(self.input_ids[:T], self.positions[:T]) # warm up
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=pool):
+                out = self.model(self.input_ids[:T], self.positions[:T])
+            self.graphs[bsz] = (g, out)
+        MOE_DENSE = False
+        print(f"[tinyserve] captured {len(self.graphs)} decode CUDA graphs in {time.time() - t:.1f}s")
+
+    @torch.inference_mode()
+    def run(self, batch: list[ScheduledRequest]) -> tuple[list[int], torch.Tensor]:
+        global ATTN_META
+        is_decode = all(s.num_new == 1 for s in batch)
+        size = next((s for s in self.graph_sizes() if s >= len(batch)), None)
+        if self.graphs and is_decode and size is not None:
+            T, ATTN_META, rows = self._prepare(batch, pad_to=size, for_graph=True)
+            graph, out = self.graphs[size]
+            graph.replay()  # one launch , same buffers
+            hidden = out
+        else:
+            T, ATTN_META, rows = self._prepare(batch)
+            hidden = self.model(self.input_ids[:T], self.positions[:T])
+        logits = self.model.logits(hidden[rows])
+        return sample(logits, [s.req.params for s in batch]), logits
+
+### ENGINE ###
+@dataclass
+class Output:
+    request_id: str
+    text: str            # full text so far
+    delta: str           # new text since the last output
+    token_ids: list[int]
+    finished: bool
+    finish_reason: str | None
+    num_prompt_tokens: int
+    num_cached_tokens: int
+    logprobs: list[torch.Tensor] | None = None # [vocab] per generated token , on cpu
+
+class Detokenizer:
+    """
+    turns generated ids into text a bit at a time instead of decoding everything every step
+    holds back a trailing "\ufffd" since that means a multi byte character isnt finished yet
+    """
+    def __init__(self, enc):
+        self.enc = enc
+        self.text = ""
+        self.prefix = 0 # start of the window we decode
+        self.read = 0   # ids already turned into text
+
+    def decode(self, ids):
+        return self.enc.decode([t for t in ids if t != self.enc.eot_token]) # skip the eot
+
+    def update(self, ids, final) -> str:
+        old = self.decode(ids[self.prefix:self.read])
+        new = self.decode(ids[self.prefix:])
+        if len(new) <= len(old) or (new.endswith("\ufffd") and not final):
+            return ""
+        delta = new[len(old):]
+        self.text += delta
+        self.prefix, self.read = self.read, len(ids)
+        return delta
+
+class Engine:
+    # put it all together
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.enc = tiktoken.get_encoding("gpt2")
+        self.stop_ids = {self.enc.eot_token}
+        self.runner = ModelRunner(cfg)
+        num_blocks = self.runner.allocate_kv_cache()
+        if cfg.use_cuda_graphs:
+            self.runner.capture_cuda_graphs()
+        self.kv = KVCacheManager(num_blocks, cfg.block_size, cfg.enable_prefix_caching)
+        self.scheduler = Scheduler(cfg, self.kv)
+        self.detok: dict[str, Detokenizer] = {}
+        self.requests: dict[str, Request] = {}
+
+    def encode(self, prompt: str) -> list[int]:
+        # every pretraining doc started with eot , so prompts do too
+        return [self.enc.eot_token] + self.enc.encode_ordinary(prompt)
+
+    def add_request(self, prompt: str | list[int], params: SamplingParams, request_id: str | None = None):
+        ids = self.encode(prompt) if isinstance(prompt, str) else list(prompt)
+        assert 0 < len(ids) < self.cfg.max_model_len, "prompt too long"
+        rid = request_id or uuid.uuid4().hex
+        self.requests[rid] = req = Request(rid, ids, params)
+        self.scheduler.add(req)
+        self.detok[rid] = Detokenizer(self.enc)
+        return rid
+
+    def abort(self, request_id: str) -> None:
+        # client went away , stop it and give its pages back
+        req = self.requests.pop(request_id, None)
+        if req is not None and not req.finished:
+            self.scheduler.finish(req, "abort")
+            self.detok.pop(request_id, None)
+
+    def has_work(self):
+        return self.scheduler.has_work()
+
+    def step(self):
+        batch = self.scheduler.schedule()
+        if not batch:
+            return []
+        tokens, logits = self.runner.run(batch)
+        outputs = []
+        for i, (s, tok) in enumerate(zip(batch, tokens)):
+            req = s.req
+            if not s.completes_prompt: # chunked prefill mid prompt , the sample is junk
+                continue
+            forced = req.params.forced_token_ids # teacher forcing for tests
+            if forced is not None:
+                tok = forced[len(req.output_ids)]
+            if req.params.return_logprobs:
+                req.logprobs.append(logits[i].log_softmax(-1).cpu())
+            req.token_ids.append(tok)
+            n_out = len(req.output_ids)
+            if tok in self.stop_ids and not req.params.ignore_eos:
+                self.scheduler.finish(req, "stop")
+            elif n_out >= req.params.max_tokens or req.num_tokens >= self.cfg.max_model_len:
+                self.scheduler.finish(req, "length")
+            d = self.detok[req.request_id]
+            delta = d.update(req.output_ids, req.finished)
+            outputs.append(Output(
+                req.request_id, d.text, delta, req.output_ids, req.finished,
+                req.finish_reason, req.prompt_len, req.num_cached_tokens,
+                req.logprobs if req.params.return_logprobs else None,
+            ))
+            if req.finished:
+                del self.detok[req.request_id]
+                del self.requests[req.request_id]
+        return outputs
+
+    def generate(self, prompts: list, params: SamplingParams | list[SamplingParams]):
+        # offline batch api , add everything and step until done
+        params = params if isinstance(params, list) else [params] * len(prompts)
+        rids = [self.add_request(p, sp) for p, sp in zip(prompts, params)]
+        done: dict[str, Output] = {}
+        while self.has_work():
+            for o in self.step():
+                if o.finished:
+                    done[o.request_id] = o
+        return [done[r] for r in rids]
 
 ### DEMOS ###
 def kv_cache_demo():
@@ -714,14 +998,39 @@ def attention_demo(device):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["kv-demo", "attn-demo"])
-    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("command", choices=["generate", "kv-demo", "attn-demo"])
+    ap.add_argument("--model", default="log/latest.pt", help="our checkpoint (latest.pt , sft_model.pt , ppo_model.pt)")
+    ap.add_argument("--prompt", default="The capital of France is")
+    ap.add_argument("--max-tokens", type=int, default=64)
+    ap.add_argument("--temperature", type=float, default=0.0)
+    ap.add_argument("--attention-backend", default="flash_attn", choices=["flash_attn", "torch"])
+    ap.add_argument("--max-model-len", type=int, default=1024)
+    ap.add_argument("--max-num-seqs", type=int, default=128)
+    ap.add_argument("--max-num-batched-tokens", type=int, default=2048)
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.85)
+    ap.add_argument("--num-kv-blocks", type=int, default=0, help="0 = size from gpu memory")
+    ap.add_argument("--no-cuda-graphs", action="store_true")
+    ap.add_argument("--no-prefix-caching", action="store_true")
+    ap.add_argument("--device", default="")
+    ap.add_argument("--seed", type=int, default=0)
     a = ap.parse_args()
     if a.command == "kv-demo":   # pure bookkeeping , no model , no gpu
         kv_cache_demo()
         return
     if a.command == "attn-demo": # paged attention vs dense , no model weights
-        attention_demo(a.device)
+        attention_demo(a.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        return
+
+    cfg = Config(model=a.model, attention_backend=a.attention_backend,
+                 max_model_len=a.max_model_len, max_num_seqs=a.max_num_seqs,
+                 max_num_batched_tokens=a.max_num_batched_tokens,
+                 gpu_memory_utilization=a.gpu_memory_utilization, num_kv_blocks=a.num_kv_blocks,
+                 use_cuda_graphs=not a.no_cuda_graphs,
+                 enable_prefix_caching=not a.no_prefix_caching, device=a.device, seed=a.seed)
+    engine = Engine(cfg)
+    if a.command == "generate":
+        out = engine.generate([a.prompt], SamplingParams(temperature=a.temperature, max_tokens=a.max_tokens))[0]
+        print(a.prompt + out.text)
         return
 
 
