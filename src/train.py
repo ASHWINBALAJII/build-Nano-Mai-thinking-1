@@ -328,6 +328,8 @@ from datasets import load_dataset
 model = MAI(MAIConfig())
 model.to(device)
 model = torch.compile(model)
+raw_model = model._orig_mod # same weights , not compiled , used for sampling
+enc = tiktoken.get_encoding("gpt2")
 
 
 class DataLoaderLite:
@@ -448,6 +450,40 @@ for step in range(max_steps):
                 val_loss_accum += loss.detach()
         print(f"validation loss: {val_loss_accum.item():.4f}")
 
+    # once in a while generate from the model (except step 0, which is noise)
+    # uses raw_model since the compiled one recompiles for every new length
+    if (step > 0 and step % 100 == 0) or last_step:
+        model.eval()
+        num_return_sequences = 4
+        max_length = 32
+        tokens = enc.encode("Hello, I'm a language model,")
+        tokens = torch.tensor(tokens, dtype=torch.long)
+        tokens = tokens.unsqueeze(0).repeat(num_return_sequences, 1)
+        xgen = tokens.to(device)
+        sample_rng = torch.Generator(device=device)
+        sample_rng.manual_seed(42)
+        while xgen.size(1) < max_length:
+            # forward the model to get the logits
+            with torch.no_grad():
+                logits, _, _ = raw_model(xgen) # (B, T, vocab_size)
+                # take the logits at the last position
+                logits = logits[:, -1, :] # (B, vocab_size)
+                # get the probabilities
+                probs = F.softmax(logits, dim=-1)
+                # do top-k sampling of 50 (huggingface pipeline default)
+                topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)
+                # select a token from the top-k probabilities
+                ix = torch.multinomial(topk_probs, 1, generator=sample_rng) # (B, 1)
+                # gather the corresponding indices
+                xcol = torch.gather(topk_indices, -1, ix) # (B, 1)
+                # append to the sequence
+                xgen = torch.cat((xgen, xcol), dim=1)
+        # print the generated text
+        for i in range(num_return_sequences):
+            tokens = xgen[i, :max_length].tolist()
+            decoded = enc.decode(tokens)
+            print(f"sample {i}: {decoded}")
+
     # training loop
     model.train()
     optimizer.zero_grad()
@@ -481,30 +517,6 @@ for step in range(max_steps):
     print(f"step {step:5d} | loss: {loss_accum.item() - aux_v:.6f} | aux: {aux_v:.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
 
 train_loader.close() # done with the data
-
-
-num_return_sequences = 5
-max_length = 100
-
-
-
-model.eval()
-torch.manual_seed(42)
-if device == "cuda":
-    torch.cuda.manual_seed(42)
-
-while x.size(1) < max_length:
-    with torch.no_grad():
-        logits, _, _ = model(x)
-        logits = logits[:, -1, :]
-        probs = F.softmax(logits, dim=-1)
-        topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)
-        ix = torch.multinomial(topk_probs, num_samples=1)
-        xcol = torch.gather(topk_indices, -1, ix)                   # (B, 1)
-        x = torch.cat((x, xcol), dim=1)
-
-'''for i in range(num_return_sequences):
-    print(">", enc.decode(x[i, :max_length].tolist()))'''
 
 # force exit so a leftover thread cant keep the cloud box running (and billing)
 sys.stdout.flush()
