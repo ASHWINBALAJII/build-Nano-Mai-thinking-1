@@ -2,10 +2,15 @@
 # our pretrained MAI + a reward head , trained to say if an sst2 sentence is positive (1) or negative (0)
 # run: python src/reward_model.py   (PRETRAINED=path/to/latest.pt , LOG_DIR=where to save)
 import os
+import time
+from dataclasses import asdict
 import torch
+import torch.nn as nn
 import tiktoken
 from datasets import load_dataset
 from torch.utils.data import DataLoader
+from model import MAIConfig
+from rlhf_heads import MAIRewardModel
 
 #auto detect device
 device = "cpu"
@@ -75,3 +80,79 @@ x, score, score_index = next(iter(train_dataloader))
 print(x[1])
 print(score[1], score_index[1])
 print(enc.decode(x[1, :score_index[1]+1].tolist()))
+
+# ---------------- llm with reward head ----------------
+# like ashwani , the reward model starts from the pretrained model (not the sft one)
+log_dir = os.environ.get("LOG_DIR", "log")
+pretrained_path = os.environ.get("PRETRAINED", os.path.join(log_dir, "latest.pt"))
+ckpt = torch.load(pretrained_path, map_location="cpu", weights_only=False)
+config = MAIConfig(**ckpt['config'])
+model = MAIRewardModel(config)
+model.llm.load_state_dict(ckpt['model'])
+del ckpt
+print(f"loaded pretrained model from {pretrained_path}")
+
+scores, aux = model(x)
+print(scores.shape) # one score per token , we only use the one at score_index
+
+# ---------------- training config ----------------
+model.to(device)
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+criterion = nn.BCELoss()
+num_epochs = 1 # N+ implementation details paper
+max_steps = int(os.environ.get("MAX_STEPS", 0)) # 0 = full epoch , small number for a quick test
+
+def score_at_index(x, score_index):
+    with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+        scores, aux = model(x)
+    batch_indices = torch.arange(scores.shape[0], device=scores.device)
+    return scores[batch_indices, score_index], aux
+
+def validate():
+    model.eval()
+    total_loss = 0
+    for x, target, score_index in val_dataloader:
+        x, target, score_index = x.to(device), target.to(device), score_index.to(device)
+        with torch.no_grad():
+            score, aux = score_at_index(x, score_index)
+            loss = criterion(score, target)
+        total_loss += loss.item()
+    print('validation loss:', total_loss / len(val_dataloader))
+
+# ---------------- training loop ----------------
+validate()
+step = 0
+for epoch in range(num_epochs):
+    model.train()
+    for x, target, score_index in train_dataloader:
+        t0 = time.time()
+        x, target, score_index = x.to(device), target.to(device), score_index.to(device)
+        score, aux = score_at_index(x, score_index)
+        loss = criterion(score, target) + aux # aux keeps the moe experts balanced
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        model.llm.end_global_batch()
+        print(f'step {step:4d} | loss: {loss.item() - aux.item():.4f} | aux: {aux.item():.4f} | dt: {(time.time()-t0)*1000:.0f}ms')
+        step += 1
+        if max_steps and step >= max_steps:
+            break
+    validate()
+
+rm_path = os.path.join(log_dir, "reward_model.pt")
+torch.save({'model': model.state_dict(), 'config': asdict(config)}, rm_path)
+print(f"saved reward model to {rm_path}")
+
+# ---------------- confusion matrix ----------------
+# rows = true label (neg , pos) , cols = predicted (neg , pos) , a score > 0.5 means positive
+model.eval()
+cm = torch.zeros(2, 2, dtype=torch.long)
+for x, target, score_index in val_dataloader:
+    x, target, score_index = x.to(device), target.to(device), score_index.to(device)
+    with torch.no_grad():
+        score, aux = score_at_index(x, score_index)
+    predictions = (score > 0.5).long()
+    for t, p in zip(target.long().tolist(), predictions.tolist()):
+        cm[t, p] += 1
+print(cm)
+print(f"accuracy: {(cm[0, 0] + cm[1, 1]).item() / cm.sum().item():.3f}")
