@@ -18,7 +18,10 @@ from collections import OrderedDict, deque
 from dataclasses import dataclass
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
+
+from model import MAIConfig
 
 try:
     from flash_attn import flash_attn_varlen_func
@@ -361,6 +364,199 @@ def flash_attention(q, k_cache, v_cache, meta, scale, window=0):
 ATTENTION_BACKENDS = {"flash_attn": flash_attention, "torch": torch_ref_attention}
 ATTN_META: AttnMetadata | None = None
 ATTN_FN = torch_ref_attention
+MOE_DENSE = False # True while capturing cuda graphs , every expert runs (fixed shapes)
+
+### MAI REWRITTEN FOR PACKED + PAGED INPUTS ###
+# same parameter names as model.py so checkpoints load straight in
+# x is [T, C] , all requests of the step packed together , no batch dim , no padding
+
+def rotate_half(x):
+    x1, x2 = x.chunk(2, dim=-1)
+    return torch.cat((-x2, x1), dim=-1)
+
+class GQA(nn.Module):
+    def __init__(self, config, is_local):
+        super().__init__()
+        self.query = nn.Linear(config.n_embd, config.n_head * config.head_dim, bias=False)
+        self.key = nn.Linear(config.n_embd, config.n_kv_head * config.head_dim, bias=False)
+        self.value = nn.Linear(config.n_embd, config.n_kv_head * config.head_dim, bias=False)
+        self.c_proj = nn.Linear(config.n_head * config.head_dim, config.n_embd, bias=False)
+        self.q_norm = nn.RMSNorm(config.head_dim)
+        self.k_norm = nn.RMSNorm(config.head_dim)
+        self.H, self.Hkv, self.D = config.n_head, config.n_kv_head, config.head_dim
+        self.is_local = is_local
+        self.window = config.window_size if is_local else 0 # global layers see everything
+        self.kv_cache: torch.Tensor | None = None # [2, num_blocks, block_size, Hkv, D]
+
+    def forward(self, x, cos, sin):
+        T = x.shape[0]
+        q = self.q_norm(self.query(x).view(T, self.H, self.D))  # qk-norm before rope
+        k = self.k_norm(self.key(x).view(T, self.Hkv, self.D))
+        v = self.value(x).view(T, self.Hkv, self.D)
+        if self.is_local:                                        # rope on local layers , NoPE on global
+            q = (q * cos + rotate_half(q) * sin).to(x.dtype)
+            k = (k * cos + rotate_half(k) * sin).to(x.dtype)
+
+        meta = ATTN_META
+        if meta is None: # memory profiling run , shapes only
+            return self.c_proj(q.reshape(T, -1) * 0)
+
+        # write this step's k/v into the pages first , then attend over the whole context
+        # cache.view(-1, Hkv, D)[slot] == cache[page, offset]
+        k_cache, v_cache = self.kv_cache[0], self.kv_cache[1]
+        n = meta.slot_mapping.shape[0]
+        k_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, k[:n])
+        v_cache.view(-1, self.Hkv, self.D).index_copy_(0, meta.slot_mapping, v[:n])
+        out = ATTN_FN(q[:n], k_cache, v_cache, meta, self.D ** -0.5, self.window)
+        return self.c_proj(out.reshape(n, -1))
+
+class MLP(nn.Module): # dense swiglu , layer 0
+    def __init__(self, config):
+        super().__init__()
+        hidden = config.dense_ffn // 2
+        self.c_fc = nn.Linear(config.n_embd, hidden, bias=False)
+        self.c_gate = nn.Linear(config.n_embd, hidden, bias=False)
+        self.c_proj = nn.Linear(hidden, config.n_embd, bias=False)
+
+    def forward(self, x):
+        return self.c_proj(F.silu(self.c_gate(x)) * self.c_fc(x))
+
+class Expert(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        hidden = config.expert_ffn // 2
+        self.c_fc = nn.Linear(config.d_latent, hidden, bias=False)
+        self.c_gate = nn.Linear(config.d_latent, hidden, bias=False)
+        self.c_proj = nn.Linear(hidden, config.d_latent, bias=False)
+
+    def forward(self, x):
+        return self.c_proj(F.silu(self.c_gate(x)) * self.c_fc(x))
+
+class Router(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+        self.gate = nn.Linear(config.n_embd, config.num_experts, bias=False)
+
+class SparseMoE(nn.Module):
+    """
+    latent moe , same math as training but no aux loss
+    training ran every expert on every token (gate 0 for unchosen) so torch.compile had fixed shapes ,
+    here each expert only runs on the tokens that picked it , except during cuda graph capture
+    where shapes have to be fixed so we fall back to running them all
+    """
+    def __init__(self, config):
+        super().__init__()
+        self.top_k = config.top_k
+        self.router = Router(config)
+        self.w_down = nn.Linear(config.n_embd, config.d_latent, bias=False) # shared squeeze
+        self.w_up = nn.Linear(config.d_latent, config.n_embd, bias=False)   # shared expand
+        self.experts = nn.ModuleList([Expert(config) for _ in range(config.num_experts)])
+
+    def forward(self, x):
+        probs = F.softmax(self.router.gate(x.float()), dim=-1)       # router in fp32 , on the full size x
+        gates, idx = torch.topk(probs, self.top_k, dim=-1)
+        gates = gates / gates.sum(dim=-1, keepdim=True)
+        latent = self.w_down(x)
+        out = torch.zeros(latent.shape, device=x.device, dtype=torch.float32) # combine in fp32
+        if MOE_DENSE:
+            w = torch.zeros_like(probs).scatter(1, idx, gates)
+            for e, expert in enumerate(self.experts):
+                out = out + expert(latent).float() * w[:, e:e+1]
+        else:
+            for e, expert in enumerate(self.experts):
+                tok, slot = (idx == e).nonzero(as_tuple=True)   # which tokens picked expert e
+                if tok.numel():
+                    out.index_add_(0, tok, expert(latent[tok]).float() * gates[tok, slot, None])
+        return self.w_up(out.to(x.dtype))
+
+class Block(nn.Module):
+    def __init__(self, config, layer_idx):
+        super().__init__()
+        self.ln_1 = nn.RMSNorm(config.n_embd)
+        self.attn = GQA(config, is_local=(layer_idx + 1) % config.global_every != 0)
+        self.ln_1_post = nn.RMSNorm(config.n_embd)
+        self.ln_2 = nn.RMSNorm(config.n_embd)
+        self.use_moe = (layer_idx != 0) and (layer_idx % 2 == 1)
+        self.ffn = SparseMoE(config) if self.use_moe else MLP(config)
+        self.ln_2_post = nn.RMSNorm(config.n_embd)
+
+    def forward(self, x, cos, sin):
+        x = x + self.ln_1_post(self.attn(self.ln_1(x), cos, sin)) # post norms , no dropout at inference
+        return x + self.ln_2_post(self.ffn(self.ln_2(x)))
+
+class Model(nn.Module):
+    def __init__(self, config: MAIConfig, max_position: int):
+        super().__init__()
+        self.config = config
+        self.wte = nn.Embedding(config.vocab_size, config.n_embd)
+        self.h = nn.ModuleList([Block(config, i) for i in range(config.n_layer)])
+        self.ln_f = nn.RMSNorm(config.n_embd)
+        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+        self.wte.weight = self.lm_head.weight # tied
+        # rope table by absolute position , same as training (cat(freqs, freqs) + rotate_half)
+        D = config.head_dim
+        inv_freq = 1.0 / (config.rope_base ** (torch.arange(0, D, 2, dtype=torch.float64) / D))
+        freqs = torch.outer(torch.arange(max_position, dtype=torch.float64), inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        self.register_buffer("cos", emb.cos().float(), persistent=False)
+        self.register_buffer("sin", emb.sin().float(), persistent=False)
+        self.lm_head_fp32 = None # filled after loading , final logits in fp32 like training
+
+    def forward(self, input_ids, positions):
+        cos, sin = self.cos[positions][:, None, :], self.sin[positions][:, None, :] # [T, 1, D]
+        x = self.wte(input_ids)
+        for block in self.h:
+            x = block(x, cos, sin)
+        return self.ln_f(x)
+
+    def logits(self, hidden):
+        return F.linear(hidden.float(), self.lm_head_fp32)
+
+def load_model(path: str, dtype, max_position: int, device: str):
+    # our checkpoints are {'model': state_dict, 'config': dict} (latest.pt , sft_model.pt , ppo_model.pt)
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    config = MAIConfig(**ckpt['config'])
+    assert max_position <= config.block_size, f"max_model_len {max_position} > trained block_size {config.block_size}"
+    sd = ckpt['model']
+    if any(k.startswith('llm.') for k in sd): # rlhf wrappers , keep just the language model
+        sd = {k[4:]: v for k, v in sd.items() if k.startswith('llm.')}
+    sd = {k: v for k, v in sd.items() if not k.endswith('f_global')} # moe balance stats , training only
+    torch.set_default_dtype(dtype)
+    with torch.device(device):
+        model = Model(config, max_position)
+    torch.set_default_dtype(torch.float32)
+    model.load_state_dict(sd, strict=True)
+    model.lm_head_fp32 = model.lm_head.weight.detach().float()
+    return model.eval()
+
+### SAMPLER ###
+def sample(logits, params: list[SamplingParams]):
+    """
+    one batched call for mixed settings
+    logits: [B, V] , one row per request that gets a real sample this step
+    """
+    greedy = logits.argmax(-1)
+    if all(p.temperature == 0 for p in params):
+        return greedy.tolist()
+    dev = logits.device
+    # temp 0 rows use 1.0 here and get swapped for greedy at the end
+    temp = torch.tensor([p.temperature or 1.0 for p in params], device=dev)
+    logits = logits / temp[:, None]
+    V = logits.shape[-1]
+    top_k = torch.tensor([p.top_k if p.top_k > 0 else V for p in params], device=dev)
+    top_p = torch.tensor([p.top_p for p in params], device=dev)
+    # sort high to low , drop anything past top_k or once the cumulative prob passed top_p
+    sorted_logits, sorted_idx = logits.sort(-1, descending=True)
+    ranks = torch.arange(V, device=dev)[None, :]
+    probs = sorted_logits.softmax(-1)
+    drop = (ranks >= top_k[:, None]) | (probs.cumsum(-1) - probs > top_p[:, None])
+    sorted_logits = sorted_logits.masked_fill(drop, float("-inf"))
+    probs = torch.empty_like(logits).scatter_(-1, sorted_idx, sorted_logits).softmax(-1)
+    # gumbel max: argmax(log p + gumbel) is a sample from p , no multinomial needed
+    gumbel = -torch.empty_like(probs).exponential_().log()
+    sampled = (probs.log() + gumbel).argmax(-1)
+    is_greedy = torch.tensor([p.temperature == 0 for p in params], device=dev)
+    return torch.where(is_greedy, greedy, sampled).tolist()
 
 ### DEMOS ###
 def kv_cache_demo():
