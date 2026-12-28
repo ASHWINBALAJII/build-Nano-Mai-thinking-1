@@ -320,6 +320,10 @@ if torch.cuda.is_available():
 
 import tiktoken
 import time
+import os
+import sys
+import atexit
+from datasets import load_dataset
 
 model = MAI(MAIConfig())
 model.to(device)
@@ -327,32 +331,67 @@ model = torch.compile(model)
 
 
 class DataLoaderLite:
-    def __init__(self, B, T):
+    def __init__(self, B, T, split):
         self.B = B
         self.T = T
+        assert split in {'train', 'val'}
+        self.split = split
+        self.enc = tiktoken.get_encoding('gpt2')
+        self.eot = self.enc._special_tokens['<|endoftext|>'] # marks where each doc starts
+        if split == 'val':
+            # val split is small (~9k docs) so tokenize it once and keep it
+            # streaming=True so it only pulls the val file and not all 24GB of train
+            docs = [d["text"] for d in load_dataset("DKYoon/SlimPajama-6B", split="validation", streaming=True)]
+            tokens = []
+            for toks in self.enc.encode_ordinary_batch(docs):
+                tokens.append(self.eot)
+                tokens.extend(toks)
+            self.tokens = torch.tensor(tokens)
+            print(f"loaded {len(self.tokens)} val tokens")
+        self.reset()
 
-       
-        with open('input.txt', 'r') as f:
-            text = f.read()
-        enc = tiktoken.get_encoding('gpt2')
-        tokens = enc.encode(text)
-        self.tokens = torch.tensor(tokens)
-        print(f"loaded {len(self.tokens)} tokens")
-        print(f"1 epoch = {len(self.tokens) // (B * T)} batches")
+    def reset(self):
+        if self.split == 'val':
+            self.current_position = 0
+        else:
+            # stream train from hf , nothing saved to disk
+            self.close()
+            ds = load_dataset("DKYoon/SlimPajama-6B", split="train", streaming=True)
+            self.docs = iter(ds.shuffle(seed=1337, buffer_size=10_000))
+            self.buffer = []
 
-        # state
-        self.current_position = 0
+    def next_docs(self, n=256):
+        texts = []
+        for _ in range(n):
+            try:
+                texts.append(next(self.docs)["text"])
+            except StopIteration: # went through all 6B tokens , start over
+                self.docs.close()
+                self.docs = iter(load_dataset("DKYoon/SlimPajama-6B", split="train", streaming=True))
+        return texts
+
+    def close(self):
+        # close the hf stream ourselves , otherwise python hangs on exit
+        if getattr(self, "docs", None) is not None:
+            self.docs.close()
+            self.docs = None
 
     def next_batch(self):
         B, T = self.B, self.T
-        buf = self.tokens[self.current_position : self.current_position+B*T+1]
+        if self.split == 'val':
+            buf = self.tokens[self.current_position : self.current_position+B*T+1]
+            self.current_position += B * T
+            if self.current_position + (B * T + 1) > len(self.tokens):
+                self.current_position = 0
+        else:
+            while len(self.buffer) < B*T+1:
+                for toks in self.enc.encode_ordinary_batch(self.next_docs()):
+                    self.buffer.append(self.eot)
+                    self.buffer.extend(toks)
+            buf = torch.tensor(self.buffer[:B*T+1])
+            self.buffer = self.buffer[B*T:]
         x = (buf[:-1]).view(B, T) # inputs
         y = (buf[1:]).view(B, T) # targets
-        # advance the position in the tensor
-        self.current_position += B * T
-       
-        if self.current_position + (B * T + 1) > len(self.tokens):
-            self.current_position = 0
         return x, y
 total_batch_size = 524288 # 2**19, ~0.5M, in number of tokens
 B = 16 # micro batch size
@@ -362,15 +401,17 @@ grad_accum_steps = total_batch_size // (B * T)
 print(f"total desired batch size: {total_batch_size}")
 print(f"=> calculated gradient accumulation steps: {grad_accum_steps}")
 
-train_loader = DataLoaderLite(B=B, T=T)
+train_loader = DataLoaderLite(B=B, T=T, split="train")
+val_loader = DataLoaderLite(B=B, T=T, split="val")
+atexit.register(train_loader.close) # still closes the stream if training crashes or ctrl+c
 
 torch.set_float32_matmul_precision('highest')   # keep router and lm_head in real fp32
 
 
 max_lr = 2e-4
 min_lr = max_lr * 0.1    # paper decays only to 0.1x
-warmup_steps = 10        # will change once slimpajama is in
-max_steps = 100
+warmup_steps = 72        # same ~3.7% warmup as karpathy
+max_steps = 1907         # 1907 * 0.5M = ~1B tokens , about 20 tokens per param
 def get_lr(it):
     # 1) linear warmup for warmup_iters steps
     if it < warmup_steps:
@@ -388,6 +429,27 @@ def get_lr(it):
 optimizer = model.configure_optimizers(weight_decay=0.1, attn_weight_decay=0.01, embed_weight_decay=0.005, learning_rate=max_lr, device=device)
 for step in range(max_steps):
     t0 = time.time()
+    last_step = (step == max_steps - 1)
+
+    # once in a while evaluate our validation loss
+    if step % 100 == 0 or last_step:
+        model.eval()
+        val_loader.reset()
+        with torch.no_grad():
+            val_loss_accum = 0.0
+            val_loss_steps = 20
+            for _ in range(val_loss_steps):
+                x, y = val_loader.next_batch()
+                x, y = x.to(device), y.to(device)
+                device_type = "cuda" if device == "cuda" else "cpu"
+                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                    logits, loss, aux = model(x, y)
+                loss = (loss - aux) / val_loss_steps # only the lm loss
+                val_loss_accum += loss.detach()
+        print(f"validation loss: {val_loss_accum.item():.4f}")
+
+    # training loop
+    model.train()
     optimizer.zero_grad()
     loss_accum = 0.0
     aux_accum = 0.0
@@ -416,8 +478,9 @@ for step in range(max_steps):
     tokens_processed = train_loader.B * train_loader.T * grad_accum_steps
     tokens_per_sec = tokens_processed / dt
     aux_v = aux_accum.item()
-    print(f"step {step:4d} | loss: {loss_accum.item() - aux_v:.6f} | aux: {aux_v:.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
+    print(f"step {step:5d} | loss: {loss_accum.item() - aux_v:.6f} | aux: {aux_v:.6f} | lr {lr:.4e} | norm: {norm:.4f} | dt: {dt*1000:.2f}ms | tok/sec: {tokens_per_sec:.2f}")
 
+train_loader.close() # done with the data
 
 
 num_return_sequences = 5
@@ -443,19 +506,6 @@ while x.size(1) < max_length:
 '''for i in range(num_return_sequences):
     print(">", enc.decode(x[i, :max_length].tolist()))'''
 
-
-    
-
-
-
-
-
-        
-
-
-
-
-
-
-
-
+# force exit so a leftover thread cant keep the cloud box running (and billing)
+sys.stdout.flush()
+os._exit(0)
