@@ -137,12 +137,12 @@ class SparseMoE(nn.Module):                   # Latent MoE
         fl = latent.view(-1, latent.size(-1))
         fg, fi = gates.view(-1, self.top_k), indices.view(-1, self.top_k)
         N = fi.size(0)
-        out = torch.zeros_like(fl, dtype=torch.float32)  # dropless accumulation in latent space, combine in FP32 (paper 2.6.3)
+        # static shapes for torch.compile: every expert runs on every token, unchosen experts get gate 0
+        # (same math as dispatching only to chosen experts, still dropless; costs E/top_k x expert FLOPs)
+        w = torch.zeros(N, self.num_experts, device=x.device, dtype=torch.float32).scatter(1, fi, fg.float())   # (N, E)
+        out = torch.zeros_like(fl, dtype=torch.float32)  # combine in FP32 (paper 2.6.3)
         for i, expert in enumerate(self.experts):
-            m = (fi == i); tm = m.any(-1)
-            if tm.any():
-                gv = (fg * m).sum(-1)[tm].unsqueeze(1)
-                out[tm] += expert(fl[tm]).float() * gv
+            out = out + expert(fl).float() * w[:, i:i+1]
         out = self.w_up(out.view(B, T, -1))            # expand -> (B, T, n_embd)
         # GShard global-batch load-balance loss
         counts = torch.zeros(self.num_experts, device=x.device)
