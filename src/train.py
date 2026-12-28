@@ -278,7 +278,7 @@ class MAI(nn.Module):
             if block.use_moe:
                 block.ffn.end_global_batch()
 
-    def configure_optimizers(self, weight_decay, attn_weight_decay, embed_weight_decay, learning_rate, device):
+    def configure_optimizers(self, weight_decay, attn_weight_decay, embed_weight_decay, learning_rate, device_type):
         # start with all of the candidate parameters (that require grad)
         param_dict = {pn: p for pn, p in self.named_parameters()}
         param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
@@ -297,7 +297,7 @@ class MAI(nn.Module):
             print(f"num {name} parameter tensors: {len(g['params'])}, with {sum(p.numel() for p in g['params']):,} parameters (wd {g['weight_decay']})")
         # Create AdamW optimizer and use the fused version if it is available
         fused_available = 'fused' in inspect.signature(torch.optim.AdamW).parameters
-        use_fused = fused_available and 'cuda' in device
+        use_fused = fused_available and device_type == "cuda"
         print(f"using fused AdamW: {use_fused}")
         optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.95, 0.925), eps=1e-8, fused=use_fused)
         return optimizer
@@ -312,6 +312,8 @@ if torch.cuda.is_available():
 elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
     device = "mps"
 print(f"using device: {device}")
+# pytorch is strict about device vs device_type , mps gets its own autocast (mapping it to cpu turned bf16 off)
+device_type = "cuda" if device.startswith("cuda") else device
 
 torch.manual_seed(1337)
 if torch.cuda.is_available():
@@ -447,7 +449,7 @@ def get_lr(it):
     return min_lr + coeff * (max_lr - min_lr)
 
 #optimize
-optimizer = model.configure_optimizers(weight_decay=0.1, attn_weight_decay=0.01, embed_weight_decay=0.005, learning_rate=max_lr, device=device)
+optimizer = model.configure_optimizers(weight_decay=0.1, attn_weight_decay=0.01, embed_weight_decay=0.005, learning_rate=max_lr, device_type=device_type)
 
 # if theres a checkpoint pick up from it , otherwise start fresh
 start_step = 0
@@ -457,7 +459,7 @@ if os.path.exists(ckpt_path):
     optimizer.load_state_dict(ckpt['optimizer'])
     train_loader.load_state_dict(ckpt['loader'])
     torch.set_rng_state(ckpt['rng'])
-    if device == "cuda" and ckpt['cuda_rng'] is not None:
+    if device_type == "cuda" and ckpt['cuda_rng'] is not None:
         torch.cuda.set_rng_state(ckpt['cuda_rng'])
     start_step = ckpt['step'] + 1
     print(f"resumed from {ckpt_path} at step {start_step}")
@@ -479,7 +481,6 @@ for step in range(start_step, max_steps):
             for _ in range(val_loss_steps):
                 x, y = val_loader.next_batch()
                 x, y = x.to(device), y.to(device)
-                device_type = "cuda" if device == "cuda" else "cpu"
                 with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
                     logits, loss, aux = model(x, y)
                 loss = (loss - aux) / val_loss_steps # only the lm loss
@@ -530,7 +531,6 @@ for step in range(start_step, max_steps):
     for micro_step in range(grad_accum_steps):
         x, y = train_loader.next_batch()
         x, y = x.to(device), y.to(device)
-        device_type = "cuda" if device == "cuda" else "cpu"
         with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
             logits, loss, aux = model(x, y)
         # grads add up on each backward , so scale to get the mean instead of the sum
@@ -545,7 +545,7 @@ for step in range(start_step, max_steps):
         param_group['lr'] = lr
     optimizer.step()
     model.end_global_batch()
-    if device == "cuda":
+    if device_type == "cuda":
         torch.cuda.synchronize() # wait for the GPU to finish work
     t1 = time.time()
     dt = t1 - t0 # time difference in seconds
@@ -566,7 +566,7 @@ for step in range(start_step, max_steps):
             'config': raw_model.config,
             'step': step,
             'rng': torch.get_rng_state(),
-            'cuda_rng': torch.cuda.get_rng_state() if device == "cuda" else None,
+            'cuda_rng': torch.cuda.get_rng_state() if device_type == "cuda" else None,
         }
         torch.save(checkpoint, ckpt_path + ".tmp")
         os.replace(ckpt_path + ".tmp", ckpt_path)
