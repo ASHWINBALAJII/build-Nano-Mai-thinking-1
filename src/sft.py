@@ -2,10 +2,13 @@
 # but on our pretrained MAI model with gpt2 tiktoken instead of hf gpt2
 # run: python src/sft.py   (PRETRAINED=path/to/latest.pt , LOG_DIR=where to save)
 import os
+import time
+from dataclasses import asdict
 import torch
 import tiktoken
 from datasets import load_dataset
 from torch.utils.data import DataLoader
+from model import MAI, MAIConfig
 
 #auto detect device
 device = "cpu"
@@ -85,3 +88,59 @@ x, y = next(iter(train_dataloader))
 print(x.shape)
 print(x[0])
 print(y[0])
+
+# ---------------- load the pretrained model ----------------
+log_dir = os.environ.get("LOG_DIR", "log")
+pretrained_path = os.environ.get("PRETRAINED", os.path.join(log_dir, "latest.pt"))
+ckpt = torch.load(pretrained_path, map_location="cpu", weights_only=False)
+model = MAI(MAIConfig(**ckpt['config']))
+model.load_state_dict(ckpt['model'])
+model.to(device)
+print(f"loaded pretrained model from {pretrained_path} (step {ckpt['step']})")
+del ckpt # the optimizer state in there is big and we dont need it
+
+# ---------------- supervised fine-tuning ----------------
+optimizer = torch.optim.AdamW(model.parameters(), lr=5e-5)
+num_epochs = 1
+max_steps = int(os.environ.get("MAX_STEPS", 0)) # 0 = full epoch , small number for a quick test
+
+def validate(epoch):
+    model.eval()
+    total_loss = 0.0
+    for x, y in val_dataloader:
+        x, y = x.to(device), y.to(device)
+        with torch.no_grad():
+            with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                logits, loss, aux = model(x, y)
+            total_loss += (loss - aux).item() # only the lm loss
+    print(f'val_loss at {epoch} epoch:', total_loss / len(val_dataloader))
+
+validate(0)
+step = 0
+for epoch in range(num_epochs):
+    model.train()
+    for x, y in train_dataloader:
+        t0 = time.time()
+        x, y = x.to(device), y.to(device)
+        with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+            logits, loss, aux = model(x, y)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        model.end_global_batch() # moe expert counts for the load balance loss
+        print(f'step {step:4d} | loss: {loss.item() - aux.item():.4f} | aux: {aux.item():.4f} | dt: {(time.time()-t0)*1000:.0f}ms')
+        step += 1
+        if max_steps and step >= max_steps:
+            break
+    validate(epoch+1)
+
+# ---------------- save the model ----------------
+sft_path = os.path.join(log_dir, "sft_model.pt")
+torch.save({'model': model.state_dict(), 'config': asdict(model.config)}, sft_path)
+print(f"saved sft model to {sft_path}")
+
+# load it back to check it works
+sft = torch.load(sft_path, map_location="cpu", weights_only=False)
+reloaded = MAI(MAIConfig(**sft['config']))
+reloaded.load_state_dict(sft['model'])
+print("reloaded sft model ok")
