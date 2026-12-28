@@ -280,6 +280,7 @@ import tiktoken
 model = MAI(MAIConfig())
 model.eval()
 model.to(device)
+model = torch.compile(model)
 
 
 class DataLoaderLite:
