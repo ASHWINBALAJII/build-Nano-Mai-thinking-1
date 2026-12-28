@@ -115,7 +115,8 @@ class Router(nn.Module):                      # softmax gating on the ORIGINaL r
         self.top_k, self.num_experts = config.top_k, config.num_experts
         self.gate = nn.Linear(config.n_embd, config.num_experts, bias=False)
     def forward(self, x):
-        probs = F.softmax(self.gate(x), dim=-1)
+        with torch.autocast(device_type=x.device.type, enabled=False):   # paper 2.6.3: router logits in FP32
+            probs = F.softmax(self.gate(x.float()), dim=-1)
         top_probs, top_idx = torch.topk(probs, self.top_k, dim=-1)
         top_probs = top_probs / top_probs.sum(dim=-1, keepdim=True)   # renormalize chosen gates
         return top_probs, top_idx, probs
@@ -136,12 +137,12 @@ class SparseMoE(nn.Module):                   # Latent MoE
         fl = latent.view(-1, latent.size(-1))
         fg, fi = gates.view(-1, self.top_k), indices.view(-1, self.top_k)
         N = fi.size(0)
-        out = torch.zeros_like(fl)                     # dropless accumulation in latent space
+        out = torch.zeros_like(fl, dtype=torch.float32)  # dropless accumulation in latent space, combine in FP32 (paper 2.6.3)
         for i, expert in enumerate(self.experts):
             m = (fi == i); tm = m.any(-1)
             if tm.any():
                 gv = (fg * m).sum(-1)[tm].unsqueeze(1)
-                out[tm] += expert(fl[tm]) * gv
+                out[tm] += expert(fl[tm]).float() * gv
         out = self.w_up(out.view(B, T, -1))            # expand -> (B, T, n_embd)
         # GShard global-batch load-balance loss
         counts = torch.zeros(self.num_experts, device=x.device)
@@ -187,31 +188,34 @@ class MAIConfig:
     n_layer:     int = 12          # L — must be a multiple of 6
 
     block_size:  int = 1024
-    vocab_size:  int = 200019 
+    vocab_size:  int = 50304       # GPT-2 tiktoken 50257 padded to a nice number; paper: 200019 (o200k_base)
 
 
     head_dim:    int = 128
-    n_kv_head:   int = 8
-    num_experts: int = 512
-    top_k:       int = 8
+    n_kv_head:   int = 2           # paper: 8
+    num_experts: int = 8           # paper: 512
+    top_k:       int = 2           # paper: 8
     window_size: int = 512
     rope_base:   int = 10000
     global_every: int = 6          # every 6th layer is global
     aux_alpha: float = 0.01
     dropout: float = 0.15
 
-    #derived from L (filled automatically) 
-    n_embd:      int = 0
-    n_head:      int = 0
+    # width set independently of depth (nano ~55.7M total); 0 = derive from L like the paper
+    n_embd:      int = 512
+    n_head:      int = 4
+    #derived from n_embd (filled automatically)
     dense_ffn:   int = 0
     d_latent:    int = 0
     expert_ffn:  int = 0
 
     def __post_init__(self):
         assert self.n_layer % 6 == 0, "L must be a multiple of 6 (last layer must be global)"
-        D = self.n_layer * 256 // 3              # D = L * 256/3
-        self.n_embd     = D
-        self.n_head     = 8 * round(self.n_layer/8) # round L up to nearest 8
+        if self.n_embd == 0:
+            self.n_embd = self.n_layer * 256 // 3     # paper: D = L * 256/3
+        if self.n_head == 0:
+            self.n_head = 8 * round(self.n_layer/8)   # paper: round L to nearest 8
+        D = self.n_embd
         self.dense_ffn  = 2 * D                  # dense FFN expands 2x  (module does //2)
         self.d_latent   = D // 2                 # Latent MoE: 2x compression
         self.expert_ffn = (3 * self.d_latent)  # experts expand 3x
@@ -252,7 +256,8 @@ class MAI(nn.Module):
             x,aux=block(x)
             total_aux=total_aux+aux
         x=self.ln_f(x)
-        logits=self.lm_head(x)
+        with torch.autocast(device_type=x.device.type, enabled=False):   # paper 2.6.3: final logits in FP32
+            logits=self.lm_head(x.float())
         total_loss=None
         if targets is not None:
             lm_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
