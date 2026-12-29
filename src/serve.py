@@ -513,7 +513,7 @@ class Model(nn.Module):
         emb = torch.cat((freqs, freqs), dim=-1)
         self.register_buffer("cos", emb.cos().float().to(dev), persistent=False)
         self.register_buffer("sin", emb.sin().float().to(dev), persistent=False)
-        self.lm_head_fp32 = None # filled after loading , final logits in fp32 like training
+        self.lm_head_fp32 = None # filled after loading , fp32 logits for sampling (only the last row per request , cheap)
 
     def forward(self, input_ids, positions):
         cos, sin = self.cos[positions][:, None, :], self.sin[positions][:, None, :] # [T, 1, D]

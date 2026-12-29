@@ -266,11 +266,10 @@ class MAI(nn.Module):
 
     def forward(self,idx,targets=None):
         x,total_aux=self.hidden(idx)
-        with torch.autocast(device_type=x.device.type, enabled=False):   # final logits in fp32
-            logits=self.lm_head(x.float())
+        logits=self.lm_head(x)   # bf16 under autocast , much faster than fp32 and fine at our size
         total_loss=None
         if targets is not None:
-            lm_loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+            lm_loss = F.cross_entropy(logits.float().view(-1, logits.size(-1)), targets.view(-1)) # loss itself in fp32
             total_loss=lm_loss+total_aux  # add aux loss
         return logits,total_loss,total_aux   # returning aux to print it separately
 

@@ -127,7 +127,7 @@ os.makedirs(log_dir, exist_ok=True)
 log_file = os.path.join(log_dir, "log.txt")
 ckpt_path = os.path.join(log_dir, "latest.pt")
 
-torch.set_float32_matmul_precision('highest')   # keep router and lm_head in real fp32
+torch.set_float32_matmul_precision('highest')   # keep the router in real fp32 (lm_head runs in bf16 now)
 
 
 max_lr = 2e-4
