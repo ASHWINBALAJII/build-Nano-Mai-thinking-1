@@ -4,7 +4,10 @@
 #
 # checkpoints:
 #   policy_v{k}.pt      {'model', 'config', 'policy_version'}  what tinyserve loads
-#   trainer_state.pt    {'v_head', 'optimizer', 'policy_version'}  value head + adam state , carried across cycles
+#   trainer_state.pt    {'v_head', 'optimizer', 'kl_beta', 'policy_version'}  carried across cycles
+#
+# adaptive kl: beta moves up when the policy drifts past kl_target from sft and down when it is under ,
+# so the penalty tightens by itself instead of being a fixed number that can be too weak
 import math
 import os
 from dataclasses import asdict
@@ -31,11 +34,22 @@ def logprobs_of(logits, ids):
     return F.log_softmax(logits[:, :-1].float(), -1).gather(2, ids[:, 1:, None]).squeeze(-1)
 
 
+def policy_and_value(model, ids):
+    # like MAIWithValueHead.forward but the value head reads a detached copy of the hidden state ,
+    # so value loss trains only the value head and can never push the language model around
+    # (without this a value loss blow up wrecked the policy , see README)
+    hidden, aux = model.llm.hidden(ids)
+    logits = model.llm.lm_head(hidden.float())
+    values = model.v_head(hidden.detach().float()).squeeze(-1)
+    return logits, values, aux
+
+
 class PPOTrainer:
-    def __init__(self, ref_path, device="cpu", lr=5e-5, kl_beta=0.1, ppo_epochs=4, mini_batch_size=8,
+    def __init__(self, ref_path, device="cpu", lr=5e-5, kl_beta=0.2, kl_target=0.1, ppo_epochs=4, mini_batch_size=8,
                  cliprange=0.2, v_coef=0.1, gamma=1.0, lam=0.95, seed=1337):
         self.device = device
         self.kl_beta, self.ppo_epochs, self.mb = kl_beta, ppo_epochs, mini_batch_size
+        self.kl_target = kl_target # mean per token kl vs sft we aim for , None = fixed beta
         self.cliprange, self.v_coef, self.gamma, self.lam = cliprange, v_coef, gamma, lam
         self.lr = lr
         torch.manual_seed(seed)
@@ -69,12 +83,13 @@ class PPOTrainer:
                 f"trainer state is for v{st['policy_version']} , policy is v{self.policy_version}"
             self.model.v_head.load_state_dict(st['v_head'])
             self.optimizer.load_state_dict(st['optimizer'])
+            self.kl_beta = st.get('kl_beta', self.kl_beta)
 
     def save(self, policy_path, state_path):
         # tmp + rename so a crash never leaves a half written checkpoint
         pol = {'model': self.model.llm.state_dict(), 'config': asdict(self.config), 'policy_version': self.policy_version}
         st = {'v_head': self.model.v_head.state_dict(), 'optimizer': self.optimizer.state_dict(),
-              'policy_version': self.policy_version}
+              'kl_beta': self.kl_beta, 'policy_version': self.policy_version}
         for obj, path in ((pol, policy_path), (st, state_path)):
             torch.save(obj, path + ".tmp")
             os.replace(path + ".tmp", path)
@@ -113,7 +128,7 @@ class PPOTrainer:
 
         with torch.no_grad():
             self.model.eval()
-            logits, values, _ = self.model(ids)
+            logits, values, _ = policy_and_value(self.model, ids)
             ref_logits, _, _ = self.ref(ids)
             cur_lp = logprobs_of(logits, ids)
             ref_lp = logprobs_of(ref_logits, ids)
@@ -144,14 +159,17 @@ class PPOTrainer:
             perm = self.rng.permutation(B)
             for s in range(0, B, self.mb):
                 mb = torch.as_tensor(perm[s:s + self.mb], device=self.device)
-                lg, vp, aux = self.model(ids[mb])
+                lg, vp, aux = policy_and_value(self.model, ids[mb])
                 lp = logprobs_of(lg, ids[mb])
                 m = mask[mb]
                 ratio = torch.exp(lp - old_lp[mb])
                 pg1 = -ratio * adv[mb]
                 pg2 = -torch.clamp(ratio, 1 - self.cliprange, 1 + self.cliprange) * adv[mb]
                 pg_loss = masked_mean(torch.max(pg1, pg2), m)
-                v_loss = masked_mean((vp[:, :-1] - returns[mb]) ** 2, m)
+                # clipped value loss (standard ppo) , the new prediction cant jump far from the old one
+                vp = vp[:, :-1]
+                vp_clip = values[mb] + torch.clamp(vp - values[mb], -self.cliprange, self.cliprange)
+                v_loss = 0.5 * masked_mean(torch.max((vp - returns[mb]) ** 2, (vp_clip - returns[mb]) ** 2), m)
                 loss = pg_loss + self.v_coef * v_loss + aux
                 self.optimizer.zero_grad()
                 loss.backward()
@@ -165,15 +183,33 @@ class PPOTrainer:
                     stats["approx_kl"].append(masked_mean(old_lp[mb] - lp, m).item())
 
         self.policy_version += 1
+        kl_ref = (kl.sum(1) / mask.sum(1).clamp(min=1)).mean().item()
+        beta_used = self.kl_beta
+        if self.kl_target:
+            # proportional controller
+            # gentle: at most +-10% per cycle , capped at 1 (a big beta made the rewards huge and unstable)
+            err = max(-0.1, min(0.1, kl_ref / self.kl_target - 1))
+            self.kl_beta = min(1.0, max(0.01, self.kl_beta * (1 + err)))
         out = {k: float(np.mean(v)) for k, v in stats.items()}
         out.update({
             "trained_on": B,
-            "kl_vs_ref": (kl.sum(1) / mask.sum(1).clamp(min=1)).mean().item(),
+            "kl_vs_ref": kl_ref,
+            "kl_beta": beta_used,
             "logprob_mismatch_max": mismatch,
             "new_policy_version": self.policy_version,
         })
         assert all(math.isfinite(v) for v in out.values()), f"non finite training stats: {out}"
         return out
+
+    @torch.no_grad()
+    def kl_to_ref(self, trajectories):
+        # mean per token kl of the served policy vs sft on these rollouts (old_logprobs came from the policy)
+        trs = [t for t in trajectories if t['state'] == 'completed']
+        if not trs:
+            return float("nan")
+        _, ids, mask, old_lp, _, _ = self.collate(trajectories)
+        ref_lp = logprobs_of(self.ref(ids)[0], ids)
+        return (((old_lp - ref_lp) * mask).sum(1) / mask.sum(1).clamp(min=1)).mean().item()
 
     @torch.no_grad()
     def logprobs_for(self, prompt_ids, completion_ids):

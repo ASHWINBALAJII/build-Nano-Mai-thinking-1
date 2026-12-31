@@ -30,7 +30,8 @@ pretrain (TinyStories) -> SFT (SST-2) -> reward model (SST-2) -> PPO
 | `serve.py` | tinyserve: paged KV cache, continuous batching, OpenAI-style API, plus RL fields (token ids, per-token logprobs, policy version) and pause / resume / update_weights |
 | `sandbox/` | reward sandbox: stdlib HTTP server with an action allowlist, run in a locked-down Docker container |
 | `orchestrator.py` | rollout controller: FSM per rollout, health checks, inference validation, sandbox calls, bounded concurrency, JSONL trajectories |
-| `ppo_trainer.py` | PPO on a published trajectory batch: KL penalty against the frozen SFT model, GAE, clipped ratio, value head, optimizer state kept across cycles |
+| `ppo_trainer.py` | PPO on a published trajectory batch: adaptive KL penalty against the frozen SFT model, GAE, clipped ratio and clipped value loss, value head on a detached trunk, optimizer state kept across cycles |
+| `grader.py` | second judge: the trained reward model scores each rollout batch inside the orchestrator |
 | `rl_cycle.py` | synchronous RL runner: start tinyserve -> rollouts -> publish batch -> stop tinyserve -> PPO -> save v_k+1 -> restart and verify |
 
 ## Results (MacBook Air, Apple Silicon)
@@ -59,7 +60,7 @@ pretrain (TinyStories) -> SFT (SST-2) -> reward model (SST-2) -> PPO
      trajectories/step_XXXX.jsonl
 ```
 
-**Rollout FSM:** `PENDING -> GENERATING -> VALIDATING -> SANDBOX -> COMPLETED`. Any state can go to `FAILED`, and the error is kept. Illegal transitions raise an error.
+**Rollout FSM:** `PENDING -> GENERATING -> VALIDATING -> SANDBOX -> GRADING -> COMPLETED`. `GRADING` is the reward-model judge, which scores the whole batch at once. Any state can go to `FAILED`, and the error is kept. Illegal transitions raise an error.
 
 **Inference validation:** before a rollout counts, the orchestrator checks that:
 - token ids are valid for the vocab, and the prompt ids match the prompt
@@ -99,6 +100,28 @@ Each run writes `runs/<name>/checkpoints/`, `trajectories/`, `batches/` and `met
 - **Every weight changes every step** (100%, with Adam). Delta weight sync pays off at large scale (Baseten quotes ~2%), but not for a tiny model trained with Adam.
 - **Reward hacking:** the policy learned that "the best" scores well with a word-list reward. For example, "i thought the story was because of the best of the best great s...". The sandbox reward is what the model optimizes, so it has to be robust.
 
+### Fixing reward hacking
+
+Changes:
+- **Sandbox v2:** negation handling, each positive word counted once, two distinct positive words needed for +1, and a repetition penalty.
+- **Second judge:** the reward model. Final reward = 0.5 sandbox + 0.5 reward model, and repetitive text gets no positive credit.
+- **Adaptive KL penalty.**
+- **More prompts and longer replies:** 16 training prompts and 60-byte completions.
+- **Held-out eval every cycle:** 8 prompts that are never trained on, plus alarms for vocabulary collapse, one dominant word, KL drift and gibberish. The run stops automatically if held-out KL passes `--max-kl`.
+
+Results, averaged over the last 5 versions and scored by the same judges. Run 1 is scored on its training prompts, because it had no held-out set.
+
+| Run | sandbox v2 | reward model | distinct words | replies with "best" | non-letter chars |
+|---|---|---|---|---|---|
+| SFT start (v0) | +0.08 | +0.19 | 0.91 | 6% | 3% |
+| 1: word-count reward | +0.47 | +0.73 | 0.50 | 62% | 2% |
+| 2: fixes, aggressive KL | +0.00 | -0.20 | 0.85 | 0% | **26%** (gibberish) |
+| 3: fixes, stable value/KL | +0.06 | +0.19 | 0.81 | 11% | 2% |
+
+- **Run 1** hacked both judges. The reward model also rates "the best of the best" as positive, which is why a stronger judge alone isn't enough.
+- **Run 2** collapsed around cycle 18 through a feedback loop. The adaptive controller raised β, which made the KL rewards large. The value loss exploded (1.3 -> 68,000), and because the value head shared the model trunk, its gradients wrecked the policy. The output turned to gibberish, KL rose further, and β rose again. Fixes: a detached value head, a clipped value loss, and β capped at 1 with at most ±10% change per cycle.
+- **Run 3** is stable: max value loss 19, KL ~0.35-0.45, no alarms in 60 cycles. It no longer hacks, but on held-out prompts it is also no better than SFT. With a harder reward and a strong KL penalty, a 1M-parameter model doesn't find real gains in 60 cycles.
+
 ## Run
 
 ```bash
@@ -112,7 +135,7 @@ python serve.py serve --model log/sft_model.pt --device cpu &   # tinyserve on :
 python orchestrator.py --attempts 4 --concurrency 8 --max-completion-tokens 40
 
 # full synchronous RL loop (manages tinyserve itself , sandbox must be up)
-python rl_cycle.py --cycles 60
+python rl_cycle.py --cycles 60          # reward model judge, adaptive KL, held-out eval and alarms on by default
 ```
 
 Docker on macOS without Docker Desktop: `brew install colima docker && colima start`.
@@ -120,4 +143,4 @@ Docker on macOS without Docker Desktop: `brew install colima docker && colima st
 ## Notes
 
 - **Inference / training logprob mismatch.** On CPU, tinyserve's logprobs match the training model to ~1e-5. On the Apple GPU (MPS), even the plain fp32 model differs from CPU by up to ~1.9 nats on some tokens. Small numerical differences flip the MoE router's top-2 choice, and a different expert gives a very different output. For RL, run inference and training on the same device, or have the trainer recompute old logprobs.
-- The sentiment sandbox is a word-list scorer: +1 if more positive than negative words, -1 if more negative, 0 otherwise. It doesn't handle negation ("not happy" scores +1).
+- The sandbox is still a word-list scorer, now with negation and a repetition penalty. The reward model judge (~78% accurate) can be fooled too, which is why there are two judges plus held-out metrics.

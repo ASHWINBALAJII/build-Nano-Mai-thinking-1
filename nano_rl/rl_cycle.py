@@ -3,6 +3,7 @@
 #   1 start tinyserve with policy v_k          5 ppo consumes the batch
 #   2 verify it serves v_k                     6 save checkpoint v_k+1
 #   3 orchestrator rollouts + sandbox rewards  7 back to 1 with v_k+1
+#     + reward model grade , held out eval
 #   4 publish the trajectory batch , stop tinyserve
 #
 # inference and training never run at the same time , so every rollout in a batch is from exactly
@@ -23,7 +24,8 @@ import time
 import httpx
 import torch
 
-from orchestrator import Orchestrator, TinyServeClient, SandboxClient, default_tasks
+from orchestrator import Orchestrator, TinyServeClient, SandboxClient, default_tasks, eval_tasks
+from grader import RewardModelGrader
 from ppo_trainer import PPOTrainer
 
 
@@ -137,12 +139,17 @@ async def main():
     ap.add_argument("--run-dir", default="runs/sync_rl")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--sandbox", default="http://127.0.0.1:8100")
-    ap.add_argument("--attempts", type=int, default=8, help="rollouts per task per cycle")
+    ap.add_argument("--attempts", type=int, default=4, help="rollouts per task per cycle (16 tasks)")
+    ap.add_argument("--eval-attempts", type=int, default=4, help="rollouts per held out eval prompt (8 prompts) , 0 = no eval")
     ap.add_argument("--concurrency", type=int, default=8)
-    ap.add_argument("--max-completion-tokens", type=int, default=40)
+    ap.add_argument("--max-completion-tokens", type=int, default=60)
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--lr", type=float, default=5e-5)
-    ap.add_argument("--kl-beta", type=float, default=0.1)
+    ap.add_argument("--kl-beta", type=float, default=0.2, help="starting kl penalty")
+    ap.add_argument("--kl-target", type=float, default=0.1, help="adaptive kl target (per token) , 0 = fixed beta")
+    ap.add_argument("--reward-model", default="log/reward_model.pt", help="second judge , '' = sandbox reward only")
+    ap.add_argument("--rm-weight", type=float, default=0.5, help="final reward = (1-w) sandbox + w reward model")
+    ap.add_argument("--max-kl", type=float, default=1.5, help="stop the run if the held out kl vs sft goes past this")
     ap.add_argument("--ppo-epochs", type=int, default=4)
     ap.add_argument("--mini-batch-size", type=int, default=8)
     a = ap.parse_args()
@@ -163,13 +170,16 @@ async def main():
         torch.save(ck, policy(0))
         versions = [0]
     v = versions[-1]
-    trainer = PPOTrainer(a.init, device="cpu", lr=a.lr, kl_beta=a.kl_beta,
+    trainer = PPOTrainer(a.init, device="cpu", lr=a.lr, kl_beta=a.kl_beta, kl_target=a.kl_target or None,
                          ppo_epochs=a.ppo_epochs, mini_batch_size=a.mini_batch_size)
     trainer.load(policy(v), state_path)
     print(f"[rl] starting at policy v{v} ({'fresh from ' + a.init if v == 0 else 'resumed'}) , {a.cycles} cycles")
 
     server = TinyServeProcess(a.port, os.path.join(a.run_dir, "tinyserve.log"))
     tasks = default_tasks(a.attempts, a.max_completion_tokens, a.temperature)
+    held_out = eval_tasks(a.eval_attempts, a.max_completion_tokens, a.temperature) if a.eval_attempts else []
+    grader = RewardModelGrader(a.reward_model) if a.reward_model else None
+    eval_dir = os.path.join(a.run_dir, "eval")
     prev_sd = None
     try:
         for cycle in range(a.cycles):
@@ -178,17 +188,34 @@ async def main():
 
             # 1-2 start tinyserve on v_k and check it really is v_k
             row["t_start_server"] = round(server.start(policy(v), v), 2)
-            orch = Orchestrator(TinyServeClient(server.url), SandboxClient(a.sandbox), a.concurrency, traj_dir)
+            orch = Orchestrator(TinyServeClient(server.url), SandboxClient(a.sandbox), a.concurrency, traj_dir,
+                                grader, a.rm_weight)
             try:
                 row.update(await verify_policy(orch, trainer, v, policy(v), prev_sd))
 
-                # 3 rollouts , rewards from the sandbox
+                # 3 rollouts , rewards from the sandbox (+ reward model)
                 trajectories, st = await orch.collect(tasks, step=v)
+                # held out eval of the same policy , saved apart and never published to the trainer
+                ev = None
+                if held_out:
+                    ev_trajs, ev = await orch.collect(held_out, step=v, out_dir=eval_dir)
             finally:
                 await orch.tinyserve.close()
                 await orch.sandbox.close()
             row.update({"rollouts": st["rollouts"], "completed": st["completed"], "failed": st["failed"],
-                        "mean_reward": st["mean_reward"], "t_rollouts": st["seconds"]})
+                        "mean_reward": st["mean_reward"], "sandbox_reward": st["mean_sandbox_reward"],
+                        "rm_score": st["mean_rm_score"], "t_rollouts": st["seconds"]})
+            if ev:
+                row.update({"eval_reward": ev["mean_reward"], "eval_sandbox": ev["mean_sandbox_reward"],
+                            "eval_rm": ev["mean_rm_score"], "eval_distinct": ev["distinct_words"],
+                            "eval_top_word": ev["top_word"], "eval_top_word_share": ev["top_word_share"],
+                            "eval_kl_ref": trainer.kl_to_ref(ev_trajs)})
+                # junk = share of characters that arent letters or spaces (gibberish has lots of , . ! etc)
+                text = "".join(t["completion"] for t in ev_trajs if t["state"] == "completed")
+                row["eval_junk_chars"] = sum(not (c.isalpha() or c == " ") for c in text) / max(1, len(text))
+                # hacking alarm: one word in most replies , the vocabulary collapsing , drifting far from sft , or gibberish
+                row["hacking_alarm"] = bool(ev["top_word_share"] > 0.5 or ev["distinct_words"] < 0.35
+                                            or row["eval_kl_ref"] > 0.5 * a.max_kl or row["eval_junk_chars"] > 0.2)
 
             # 4 publish the batch , stop inference
             manifest = publish(st["path"], st, batch_dir)
@@ -199,7 +226,7 @@ async def main():
             _, batch = consume(manifest)
             prev_sd = {k: t.clone() for k, t in trainer.model.llm.state_dict().items()}
             train = trainer.train_on_batch(batch)
-            row.update({k: train[k] for k in ("pg_loss", "v_loss", "clipfrac", "approx_kl", "kl_vs_ref",
+            row.update({k: train[k] for k in ("pg_loss", "v_loss", "clipfrac", "approx_kl", "kl_vs_ref", "kl_beta",
                                               "logprob_mismatch_max", "trained_on")})
             row["t_train"] = round(time.time() - t0, 2)
 
@@ -210,10 +237,17 @@ async def main():
             row["t_cycle"] = round(time.time() - t_cycle, 2)
             with open(metrics_path, "a") as f:
                 f.write(json.dumps(row) + "\n")
+            evs = (f" | EVAL reward {row['eval_reward']:+.3f} rm {row['eval_rm']:+.2f} distinct {row['eval_distinct']:.2f} "
+                   f"top '{row['eval_top_word']}' {row['eval_top_word_share']*100:.0f}% kl {row['eval_kl_ref']:.2f} junk {row['eval_junk_chars']*100:.0f}%"
+                   f"{'  !! HACKING ALARM' if row['hacking_alarm'] else ''}") if ev else ""
             print(f"[cycle {cycle:3d}] v{row['policy_version']}->v{v} | reward {row['mean_reward']:+.3f} "
-                  f"({row['completed']}/{row['rollouts']} ok) | kl_ref {row['kl_vs_ref']:.4f} | clip {row['clipfrac']:.3f} | "
-                  f"mismatch {row['logprob_mismatch_max']:.1e} | changed {row['weights_changed_frac']*100:.1f}% | "
-                  f"serve {row['t_start_server']}s roll {row['t_rollouts']}s train {row['t_train']}s", flush=True)
+                  f"(sandbox {row['sandbox_reward']:+.2f} rm {row['rm_score']:+.2f} , {row['completed']}/{row['rollouts']} ok) | "
+                  f"kl_ref {row['kl_vs_ref']:.3f} beta {row['kl_beta']:.3f} | mismatch {row['logprob_mismatch_max']:.0e} | "
+                  f"{row['t_cycle']}s{evs}", flush=True)
+            if ev and row["eval_kl_ref"] > a.max_kl:
+                print(f"[rl] STOP: held out kl vs sft {row['eval_kl_ref']:.2f} > --max-kl {a.max_kl} , "
+                      f"policy has drifted too far. last good checkpoint is v{row['policy_version']}", flush=True)
+                break
 
         # 7 final check: bring up the last policy and verify it
         server.start(policy(v), v)

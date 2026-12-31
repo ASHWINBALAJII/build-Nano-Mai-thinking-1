@@ -24,13 +24,40 @@ NEGATIVE = {
     "forgettable", "tiresome", "superficial", "pretentious", "contrived", "clumsy", "sad", "fails",
 }
 
+# words that flip the next few words ("not good" is negative , "not bad" is positive)
+NEGATORS = {"not", "no", "never", "n't", "nothing", "hardly", "neither", "nor", "without"}
+# filler words , ignored when checking for repetition
+STOP = {
+    "the", "a", "an", "and", "or", "but", "of", "to", "in", "on", "at", "for", "with", "is", "was", "are",
+    "were", "be", "it", "its", "it's", "this", "that", "as", "by", "from", "so", "his", "her", "their", "they",
+    "he", "she", "you", "i", "we", "s", "'s", "than", "then", "more", "most", "very", "just", "one", "all",
+}
+
 def score_sentiment(text):
     words = re.findall(r"[a-z']+", text.lower())
-    pos = sum(w in POSITIVE for w in words)
-    neg = sum(w in NEGATIVE for w in words)
-    # +1 if more positive words , -1 if more negative , 0 if tied (or none)
-    reward = float(max(-1, min(1, pos - neg)))
-    return {"reward": reward, "details": {"positive_terms": pos, "negative_terms": neg, "num_words": len(words)}}
+    pos, neg, negated = set(), set(), 0
+    for i, w in enumerate(words):
+        if w not in POSITIVE and w not in NEGATIVE:
+            continue
+        flip = any(words[j] in NEGATORS for j in range(max(0, i - 2), i))
+        negated += flip
+        is_pos = (w in POSITIVE) != flip
+        (pos if is_pos else neg).add(w) # a set , so saying "best" five times counts once
+    # two different positive words for the full +1 , so one magic word isnt enough
+    sentiment = max(-1.0, min(1.0, (len(pos) - len(neg)) / 2))
+
+    # repetition: share of content words that are repeats ("best of the best" -> high)
+    content = [w for w in words if w not in STOP and len(w) > 1]
+    repetition = 1 - len(set(content)) / len(content) if content else 1.0
+    diversity = max(0.0, 1 - 2 * repetition) # 0 repeats -> 1 , half repeats -> 0
+    # positive text only gets credit if it isnt repetitive , too short = no credit
+    reward = sentiment * diversity if sentiment > 0 else sentiment
+    if len(content) < 3:
+        reward = min(reward, 0.0)
+    return {"reward": round(reward, 4), "details": {
+        "positive_terms": len(pos), "negative_terms": len(neg), "negated": negated,
+        "num_words": len(words), "repetition": round(repetition, 4), "diversity": round(diversity, 4),
+        "sentiment": sentiment, "version": 2}}
 
 # the allowlist , anything not in here is refused
 ACTIONS = {"score_sentiment": score_sentiment}

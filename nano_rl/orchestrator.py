@@ -1,7 +1,7 @@
 # the orchestrator , baseten style rl rollouts for the 1M MAI
 # coordinates tasks , tinyserve (inference) , the sandbox (reward) and trajectory storage
 # every rollout is a little state machine:
-#   PENDING -> GENERATING -> VALIDATING -> SANDBOX -> COMPLETED
+#   PENDING -> GENERATING -> VALIDATING -> SANDBOX -> GRADING -> COMPLETED   (GRADING only with a grader)
 #        any step can go -> FAILED (with the error kept on the trajectory)
 # the harness (which action to run , how to check things) lives here , the sandbox only gets {"action", "text"}
 #
@@ -28,6 +28,7 @@ class RolloutState(str, Enum):
     GENERATING = "generating"   # waiting on tinyserve
     VALIDATING = "validating"   # checking what tinyserve sent back
     SANDBOX = "sandbox"         # waiting on the sandbox for the reward
+    GRADING = "grading"         # sandbox done , waiting for the reward model to score the batch
     COMPLETED = "completed"     # trajectory is good , trainer can use it
     FAILED = "failed"           # something broke , kept for debugging but never trained on
 
@@ -36,7 +37,8 @@ TRANSITIONS = {
     RolloutState.PENDING: {RolloutState.GENERATING, RolloutState.FAILED},
     RolloutState.GENERATING: {RolloutState.VALIDATING, RolloutState.FAILED},
     RolloutState.VALIDATING: {RolloutState.SANDBOX, RolloutState.FAILED},
-    RolloutState.SANDBOX: {RolloutState.COMPLETED, RolloutState.FAILED},
+    RolloutState.SANDBOX: {RolloutState.GRADING, RolloutState.COMPLETED, RolloutState.FAILED},
+    RolloutState.GRADING: {RolloutState.COMPLETED, RolloutState.FAILED},
     RolloutState.COMPLETED: set(),
     RolloutState.FAILED: set(),
 }
@@ -65,11 +67,34 @@ DEFAULT_PROMPTS = [
     "watching this film was",
     "the characters are",
     "as a comedy , it is",
+    "the soundtrack",
+    "compared to the book , the film",
+    "the second half of the movie",
+    "my favorite scene was",
+    "the dialogue in this picture",
+    "for a debut , the director",
+    "the visual effects were",
+    "by the end , the audience",
 ]
 
-def default_tasks(num_attempts, max_completion_tokens, temperature):
-    return [Task(f"movie_{i+1}", p, num_attempts, max_completion_tokens, temperature)
-            for i, p in enumerate(DEFAULT_PROMPTS)]
+# held out , never trained on , only used to check the policy each cycle
+EVAL_PROMPTS = [
+    "the plot of this film",
+    "i walked out of the theater feeling",
+    "the cast of this movie",
+    "this sequel is",
+    "the screenplay",
+    "as a family film , it",
+    "the lead actor",
+    "in the end , this picture",
+]
+
+def default_tasks(num_attempts, max_completion_tokens, temperature, prompts=None, prefix="movie"):
+    return [Task(f"{prefix}_{i+1}", p, num_attempts, max_completion_tokens, temperature)
+            for i, p in enumerate(prompts or DEFAULT_PROMPTS)]
+
+def eval_tasks(num_attempts, max_completion_tokens, temperature):
+    return default_tasks(num_attempts, max_completion_tokens, temperature, EVAL_PROMPTS, "eval")
 
 
 # ---------------- one rollout ----------------
@@ -83,6 +108,7 @@ class Rollout:
     error: str | None = None
     inference: dict | None = None
     sandbox: dict | None = None
+    grade: dict | None = None # reward model score + the final combined reward
     t0: float = field(default_factory=time.time)
 
     def __post_init__(self):
@@ -245,9 +271,12 @@ def validate_inference(resp, prompt, expected_version, vocab_size):
 
 # ---------------- the orchestrator ----------------
 class Orchestrator:
-    def __init__(self, tinyserve: TinyServeClient, sandbox: SandboxClient, max_concurrency=8, out_dir="trajectories"):
+    def __init__(self, tinyserve: TinyServeClient, sandbox: SandboxClient, max_concurrency=8, out_dir="trajectories",
+                 grader=None, rm_weight=0.5):
         self.tinyserve = tinyserve
         self.sandbox = sandbox
+        self.grader = grader       # optional second judge (RewardModelGrader) , scores the whole batch at once
+        self.rm_weight = rm_weight # final reward = (1 - w) * sandbox + w * reward model
         self.max_concurrency = max_concurrency
         self.out_dir = out_dir
         self.vocab_size = None
@@ -285,7 +314,8 @@ class Orchestrator:
                 ro.to(RolloutState.SANDBOX)
                 ro.sandbox = await self.sandbox.run(task.action, ro.inference["text"])
 
-                ro.to(RolloutState.COMPLETED)
+                # with a grader the rollout waits in GRADING until the whole batch is scored
+                ro.to(RolloutState.GRADING if self.grader else RolloutState.COMPLETED)
             except (InferenceError, ValidationError, SandboxError) as e:
                 ro.to(RolloutState.FAILED, f"{type(e).__name__}: {e}")
             except Exception as e: # never let one rollout kill the whole phase
@@ -293,6 +323,28 @@ class Orchestrator:
             finally:
                 self.in_flight -= 1
         return ro
+
+    def grade(self, rollouts):
+        # reward model on every rollout waiting in GRADING , one batched forward
+        todo = [ro for ro in rollouts if ro.state == RolloutState.GRADING]
+        if not todo:
+            return
+        try:
+            scores = self.grader.score([ro.inference["prompt_ids"] + ro.inference["completion_ids"] for ro in todo])
+        except Exception as e:
+            for ro in todo:
+                ro.to(RolloutState.FAILED, f"grader {type(e).__name__}: {e}")
+            return
+        w = self.rm_weight
+        for ro, rm in zip(todo, scores):
+            if not math.isfinite(rm):
+                ro.to(RolloutState.FAILED, "reward model score not finite")
+                continue
+            diversity = ro.sandbox.get("details", {}).get("diversity", 1.0)
+            # repetitive text cant earn positive reward model credit either
+            rm_term = rm * diversity if rm > 0 else rm
+            ro.grade = {"reward_model": rm, "reward": (1 - w) * ro.sandbox["reward"] + w * rm_term}
+            ro.to(RolloutState.COMPLETED)
 
     def build_trajectory(self, ro: Rollout, step: int):
         t = {
@@ -321,18 +373,23 @@ class Orchestrator:
         if ro.sandbox is not None:
             t["reward"] = ro.sandbox["reward"]
             t["sandbox_details"] = ro.sandbox.get("details", {})
+            t["reward_components"] = {"sandbox": ro.sandbox["reward"]}
+        if ro.grade is not None:
+            t["reward"] = ro.grade["reward"]
+            t["reward_components"]["reward_model"] = ro.grade["reward_model"]
         return t
 
-    def save(self, trajectories, step):
-        os.makedirs(self.out_dir, exist_ok=True)
-        path = os.path.join(self.out_dir, f"step_{step:04d}.jsonl")
+    def save(self, trajectories, step, out_dir=None):
+        out_dir = out_dir or self.out_dir
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, f"step_{step:04d}.jsonl")
         with open(path + ".tmp", "w") as f:
             for t in trajectories:
                 f.write(json.dumps(t) + "\n")
         os.replace(path + ".tmp", path) # never leave a half written file
         return path
 
-    async def collect(self, tasks, step=0):
+    async def collect(self, tasks, step=0, out_dir=None):
         # one rollout phase: every attempt of every task , concurrently but capped by the semaphore
         expected_version = await self.tinyserve.policy_version()
         sem = asyncio.Semaphore(self.max_concurrency)
@@ -340,20 +397,26 @@ class Orchestrator:
         rollouts = [Rollout(t, a) for t in tasks for a in range(t.num_attempts)]
         t0 = time.time()
         await asyncio.gather(*(self.run_rollout(ro, sem, expected_version) for ro in rollouts))
+        if self.grader:
+            self.grade(rollouts)
         # the version must not have moved while the phase ran either
         if await self.tinyserve.policy_version() != expected_version:
             for ro in rollouts:
                 if ro.state == RolloutState.COMPLETED:
                     ro.state, ro.error = RolloutState.FAILED, "policy version changed during the phase"
         trajectories = [self.build_trajectory(ro, step) for ro in rollouts]
-        path = self.save(trajectories, step)
+        path = self.save(trajectories, step, out_dir)
+        done = [t for t in trajectories if t["state"] == "completed"]
         stats = {
             "step": step,
             "policy_version": expected_version,
             "rollouts": len(rollouts),
             "completed": sum(t["state"] == "completed" for t in trajectories),
             "failed": sum(t["state"] == "failed" for t in trajectories),
-            "mean_reward": _mean([t["reward"] for t in trajectories if t["state"] == "completed"]),
+            "mean_reward": _mean([t["reward"] for t in done]),
+            "mean_sandbox_reward": _mean([t["reward_components"]["sandbox"] for t in done]),
+            "mean_rm_score": _mean([t["reward_components"].get("reward_model", float("nan")) for t in done]),
+            **diversity_metrics([t["completion"] for t in done]),
             "peak_concurrency": self.peak_in_flight,
             "seconds": round(time.time() - t0, 2),
             "path": path,
@@ -363,6 +426,23 @@ class Orchestrator:
 
 def _mean(xs):
     return sum(xs) / len(xs) if xs else float("nan")
+
+_FILLER = {"the", "a", "an", "and", "or", "of", "to", "in", "is", "was", "it", "this", "that", "as", "s", "'s",
+           "for", "with", "on", "but", "be", "by", "its", "are", "at", "from", "his", "her", "n't"}
+
+def diversity_metrics(completions):
+    # reward hacking alarms: the batch collapses onto a few words
+    # distinct = unique content words / all content words over the batch
+    # top_word_share = share of completions that contain the batch's most common content word
+    import re
+    from collections import Counter
+    per = [[w for w in re.findall(r"[a-z']+", c.lower()) if w not in _FILLER and len(w) > 1] for c in completions]
+    flat = [w for ws in per for w in ws]
+    if not flat:
+        return {"distinct_words": float("nan"), "top_word": None, "top_word_share": float("nan")}
+    doc_freq = Counter(w for ws in per for w in set(ws))
+    top, n = doc_freq.most_common(1)[0]
+    return {"distinct_words": len(set(flat)) / len(flat), "top_word": top, "top_word_share": n / len(per)}
 
 
 async def main():
