@@ -201,6 +201,81 @@ class PPOTrainer:
         assert all(math.isfinite(v) for v in out.values()), f"non finite training stats: {out}"
         return out
 
+    # ---------------- grpo ----------------
+    # no value head , no gae. the baseline is the other attempts at the same task:
+    #   advantage = (reward - mean of its group) / (std of its group)
+    # so a reply only gets pushed up if it beat its siblings on the same prompt.
+    # kl to sft is a loss term (k3 estimator , always >= 0) instead of being folded into the reward
+    def train_on_batch_grpo(self, trajectories):
+        trs, ids, mask, old_lp, score, _ = self.collate(trajectories)
+        B = ids.shape[0]
+        groups = {}
+        for i, t in enumerate(trs):
+            groups.setdefault(t['task_id'], []).append(i)
+        adv_seq = torch.zeros(B, device=self.device)
+        flat = 0
+        for idx in groups.values():
+            r = score[idx]
+            if len(idx) < 2 or r.std() < 1e-6:
+                flat += len(idx) # every attempt scored the same , nothing to learn from this group
+                continue
+            adv_seq[idx] = (r - r.mean()) / (r.std() + 1e-6)
+        adv = adv_seq[:, None] * mask # same advantage on every token of a reply
+
+        with torch.no_grad():
+            self.model.eval()
+            logits, _, _ = policy_and_value(self.model, ids)
+            cur_lp = logprobs_of(logits, ids)
+            ref_lp = logprobs_of(self.ref(ids)[0], ids)
+            mismatch = ((cur_lp - old_lp).abs() * mask).max().item()
+            kl_ref = ((((old_lp - ref_lp) * mask).sum(1)) / mask.sum(1).clamp(min=1)).mean().item()
+
+        self.model.train()
+        beta = self.kl_beta
+        stats = {"pg_loss": [], "kl_loss": [], "clipfrac": [], "approx_kl": []}
+        for _ in range(self.ppo_epochs):
+            perm = self.rng.permutation(B)
+            for s in range(0, B, self.mb):
+                mb = torch.as_tensor(perm[s:s + self.mb], device=self.device)
+                m = mask[mb]
+                if m.sum() == 0:
+                    continue
+                lg, _, aux = policy_and_value(self.model, ids[mb])
+                lp = logprobs_of(lg, ids[mb])
+                ratio = torch.exp(lp - old_lp[mb])
+                pg = torch.max(-ratio * adv[mb], -torch.clamp(ratio, 1 - self.cliprange, 1 + self.cliprange) * adv[mb])
+                pg_loss = masked_mean(pg, m)
+                d = ref_lp[mb] - lp
+                kl_loss = masked_mean(torch.exp(d) - d - 1, m) # k3 , unbiased and never negative
+                loss = pg_loss + beta * kl_loss + aux
+                self.optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                self.optimizer.step()
+                self.model.llm.end_global_batch()
+                with torch.no_grad():
+                    stats["pg_loss"].append(pg_loss.item())
+                    stats["kl_loss"].append(kl_loss.item())
+                    stats["clipfrac"].append(masked_mean(((ratio - 1).abs() > self.cliprange).float(), m).item())
+                    stats["approx_kl"].append(masked_mean(old_lp[mb] - lp, m).item())
+
+        self.policy_version += 1
+        if self.kl_target:
+            err = max(-0.1, min(0.1, kl_ref / self.kl_target - 1))
+            self.kl_beta = min(1.0, max(0.01, self.kl_beta * (1 + err)))
+        out = {k: float(np.mean(v)) if v else 0.0 for k, v in stats.items()}
+        out.update({
+            "v_loss": 0.0, # no value head in grpo
+            "trained_on": B,
+            "flat_groups_frac": flat / B,
+            "kl_vs_ref": kl_ref,
+            "kl_beta": beta,
+            "logprob_mismatch_max": mismatch,
+            "new_policy_version": self.policy_version,
+        })
+        assert all(math.isfinite(v) for v in out.values()), f"non finite training stats: {out}"
+        return out
+
     @torch.no_grad()
     def kl_to_ref(self, trajectories):
         # mean per token kl of the served policy vs sft on these rollouts (old_logprobs came from the policy)

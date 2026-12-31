@@ -122,6 +122,33 @@ Results, averaged over the last 5 versions and scored by the same judges. Run 1 
 - **Run 2** collapsed around cycle 18 through a feedback loop. The adaptive controller raised β, which made the KL rewards large. The value loss exploded (1.3 -> 68,000), and because the value head shared the model trunk, its gradients wrecked the policy. The output turned to gibberish, KL rose further, and β rose again. Fixes: a detached value head, a clipped value loss, and β capped at 1 with at most ±10% change per cycle.
 - **Run 3** is stable: max value loss 19, KL ~0.35-0.45, no alarms in 60 cycles. It no longer hacks, but on held-out prompts it is also no better than SFT. With a harder reward and a strong KL penalty, a 1M-parameter model doesn't find real gains in 60 cycles.
 
+### Longer runs, GRPO, and guarding against hacking
+
+Engineering ideas in this section come from Baseten's and NVIDIA's public RL write-ups, scaled down to a 1M model on a laptop.
+
+**Guards added:**
+- **Reward audit before every run**, adapted from Baseten's GLM 5.3 verifier checks. The final reward must give clear credit to a known-good review, nothing to an empty or one-word reply, and nothing to repeated-word hacks. It must also score a negative review below zero. The run won't start if any check fails. The audit shows the reward model alone is fooled ("film film film..." scores +0.94); the repetition gate is what brings the final reward to 0.
+- **Stop after 3 alarm cycles in a row**, and keep the **best clean checkpoint** (highest held-out reward with no alarm) as `checkpoints/best_policy.pt`.
+- **GRPO** (`--algo grpo`): the baseline is the other attempts at the same prompt (advantage = (r - group mean) / group std). There's no value head. Groups where every attempt scored the same are skipped, which NVIDIA NeMo RL calls dynamic sampling. KL to SFT goes into the loss using the k3 estimator.
+
+All runs below: 300 cycles maximum, KL target 0.35, 64 held-out samples per cycle, scored by the same judges as the table above.
+
+| Run | Held-out sandbox v2 | Held-out reward model | Distinct words | Non-letter chars |
+|---|---|---|---|---|
+| 4: PPO, best clean (v38) | +0.09 | +0.26 | 0.68 | 1% |
+| 4: PPO, at the KL stop (v92-96) | +0.02 | +0.12 | 0.57 | 4% |
+| 5: GRPO, best clean (v33) | **+0.66** | **+0.83** | 0.69 | 3% |
+| 5: GRPO, end (v295-299) | +0.36 | +0.54 | 0.84 | 5% |
+| 6: GRPO + prompt pool, best clean (v32-36) | +0.81 | +0.91 | 0.57 | 2% |
+| 6: GRPO + prompt pool, plateau (v100-299) | **+0.64** | **+0.74** | 0.71 | 3% |
+| 6: GRPO + prompt pool, end (v295-299) | +0.56 | +0.69 | 0.72 | 3% |
+
+- **Run 4 (PPO, 300 cycles)** improved until about cycle 50. Then it **hacked the second judge**: the reward model likes "film", which ended up in 60-70% of replies. Distinct words fell from 0.86 to 0.56, and 43 alarms fired. At cycle 97 the held-out KL passed 1.5 and the run stopped itself. Under the new rule (3 alarms in a row), it would have stopped at cycle 59 with v38 as the best clean policy.
+- **Run 5 (GRPO, 16 fixed prompts)** learned much faster and **never set off an alarm in 300 cycles**. Its best clean policy (v33) is about 7x PPO's best on the sandbox judge and 3x on the reward model, with varied positive wording. For example: "this sequel is struck of good fun and worth seeing humor with solid and cr...". After about cycle 100 the held-out reward slowly declined while training reward held up (+0.62 vs +0.46 by the end). The model was fitting its 16 training prompts and generalizing worse. The adaptive KL kept tightening (β 0.08 -> 0.52) and pulled it back toward SFT.
+- **Fix for run 5's overfitting** (`--prompt-pool`): Baseten picks each step's tasks from a large task pool. We do the same at our scale, drawing 16 fresh prompts per cycle from 1,000 SST-2 review openings (`prompts/train_pool.json`). The held-out prompts are excluded from the pool.
+- **Run 6 (GRPO + prompt pool) converged.** Held-out reward rose to about +0.70 by cycle 50 and then **stayed flat for 250 cycles**: +0.71, +0.70, +0.68, +0.69, +0.65 in 50-cycle windows, varying by only about 0.05 within each window. KL held at the 0.35 target and vocabulary stayed steady (distinct words ~0.71). The **train vs held-out gap disappeared**: run 5 ended with training reward 0.14 *above* held-out, run 6 stayed within 0.04. There were **0 alarms in 300 cycles**. A typical held-out reply at v200: "this sequel is solid and perfect that special satisfievool comedy has a po...". The wording is positive and varied but the grammar is broken, which is about as good as a 1M-parameter model gets.
+- **Caveat on best-checkpoint selection:** the "best clean" pick (v34, held-out +0.87) came from an early spike where vocabulary was narrower (0.57) than on the plateau. Picking by held-out reward alone favours narrower policies. A stricter rule would also require diversity, or would average over several cycles.
+
 ## Run
 
 ```bash
@@ -136,6 +163,7 @@ python orchestrator.py --attempts 4 --concurrency 8 --max-completion-tokens 40
 
 # full synchronous RL loop (manages tinyserve itself , sandbox must be up)
 python rl_cycle.py --cycles 60          # reward model judge, adaptive KL, held-out eval and alarms on by default
+python rl_cycle.py --algo grpo --attempts 8 --cycles 300 --kl-target 0.35 --eval-attempts 8 --prompt-pool prompts/train_pool.json
 ```
 
 Docker on macOS without Docker Desktop: `brew install colima docker && colima start`.

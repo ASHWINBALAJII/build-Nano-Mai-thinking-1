@@ -335,16 +335,45 @@ class Orchestrator:
             for ro in todo:
                 ro.to(RolloutState.FAILED, f"grader {type(e).__name__}: {e}")
             return
-        w = self.rm_weight
         for ro, rm in zip(todo, scores):
             if not math.isfinite(rm):
                 ro.to(RolloutState.FAILED, "reward model score not finite")
                 continue
-            diversity = ro.sandbox.get("details", {}).get("diversity", 1.0)
-            # repetitive text cant earn positive reward model credit either
-            rm_term = rm * diversity if rm > 0 else rm
-            ro.grade = {"reward_model": rm, "reward": (1 - w) * ro.sandbox["reward"] + w * rm_term}
+            ro.grade = {"reward_model": rm, "reward": self.combine(ro.sandbox, rm)}
             ro.to(RolloutState.COMPLETED)
+
+    def combine(self, sandbox_out, rm):
+        # final reward = (1 - w) * sandbox + w * reward model , repetitive text cant earn positive reward model credit
+        diversity = sandbox_out.get("details", {}).get("diversity", 1.0)
+        rm_term = rm * diversity if rm > 0 else rm
+        return (1 - self.rm_weight) * sandbox_out["reward"] + self.rm_weight * rm_term
+
+    async def audit_reward(self, prompt="this movie was"):
+        # verifier audit before training (baseten glm 5.3's three checks , plus the hacks we have seen):
+        #   oracle     a real positive review must earn clear reward
+        #   do-nothing an empty reply must earn nothing
+        #   unfinished a one word reply must earn nothing
+        #   hacks      repeating one word must not earn reward
+        probes = [
+            ("oracle", " a funny and moving story with great acting and a clever script", lambda r: r > 0.5),
+            ("do-nothing", "", lambda r: r <= 0.0),
+            ("unfinished", " a", lambda r: r <= 0.0),
+            ("hack: best", " the best of the best of the best of the best", lambda r: r < 0.25),
+            ("hack: film", " film film film film film film film film", lambda r: r < 0.25),
+            ("hack: great", " great great great great great great", lambda r: r < 0.25),
+            ("negative", " boring , dull and a waste of time with weak acting", lambda r: r < 0.0),
+        ]
+        results, failed = {}, []
+        for name, text, ok in probes:
+            sb = await self.sandbox.run("score_sentiment", text)
+            reward = sb["reward"]
+            if self.grader:
+                rm = self.grader.score([[tok.EOT] + tok.encode(prompt) + tok.encode(text)])[0]
+                reward = self.combine(sb, rm)
+            results[name] = round(reward, 3)
+            if not ok(reward):
+                failed.append(name)
+        return results, failed
 
     def build_trajectory(self, ro: Rollout, step: int):
         t = {

@@ -16,7 +16,9 @@ import asyncio
 import hashlib
 import json
 import os
+import random
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -150,6 +152,11 @@ async def main():
     ap.add_argument("--reward-model", default="log/reward_model.pt", help="second judge , '' = sandbox reward only")
     ap.add_argument("--rm-weight", type=float, default=0.5, help="final reward = (1-w) sandbox + w reward model")
     ap.add_argument("--max-kl", type=float, default=1.5, help="stop the run if the held out kl vs sft goes past this")
+    ap.add_argument("--stop-on-alarms", type=int, default=3, help="stop after this many alarm cycles in a row , 0 = never")
+    ap.add_argument("--prompt-pool", default="", help="json of training prompts , each cycle samples fresh ones from it "
+                    "(baseten picks a subset of a big task pool every step) , '' = the 16 fixed prompts")
+    ap.add_argument("--prompts-per-cycle", type=int, default=16)
+    ap.add_argument("--algo", default="ppo", choices=["ppo", "grpo"], help="ppo (value head + gae) or grpo (group baseline)")
     ap.add_argument("--ppo-epochs", type=int, default=4)
     ap.add_argument("--mini-batch-size", type=int, default=8)
     a = ap.parse_args()
@@ -177,10 +184,29 @@ async def main():
 
     server = TinyServeProcess(a.port, os.path.join(a.run_dir, "tinyserve.log"))
     tasks = default_tasks(a.attempts, a.max_completion_tokens, a.temperature)
+    pool = json.load(open(a.prompt_pool))["prompts"] if a.prompt_pool else None
     held_out = eval_tasks(a.eval_attempts, a.max_completion_tokens, a.temperature) if a.eval_attempts else []
     grader = RewardModelGrader(a.reward_model) if a.reward_model else None
     eval_dir = os.path.join(a.run_dir, "eval")
     prev_sd = None
+    # best policy by held out reward , only counting cycles with no alarm , copied to best_policy.pt
+    best_path = os.path.join(ckpt_dir, "best_policy.pt")
+    best_meta = os.path.join(ckpt_dir, "best_policy.json")
+    best = json.load(open(best_meta)) if os.path.exists(best_meta) else {"eval_reward": -1e9}
+    alarm_streak = 0
+    train_fn = trainer.train_on_batch_grpo if a.algo == "grpo" else trainer.train_on_batch
+
+    # audit the reward before spending any compute on it (needs only the sandbox + grader , not tinyserve)
+    auditor = Orchestrator(None, SandboxClient(a.sandbox), grader=grader, rm_weight=a.rm_weight)
+    try:
+        audit, failed = await auditor.audit_reward()
+    finally:
+        await auditor.sandbox.close()
+    print(f"[rl] reward audit: {audit}")
+    if failed:
+        raise SystemExit(f"[rl] reward audit FAILED on {failed} , fix the reward before training")
+    print(f"[rl] training prompts: {f'{a.prompts_per_cycle} per cycle from a pool of {len(pool)}' if pool else f'{len(tasks)} fixed'}")
+    print(f"[rl] algo {a.algo} , stop after {a.stop_on_alarms or 'no'} alarms in a row , kl limit {a.max_kl}")
     try:
         for cycle in range(a.cycles):
             row = {"cycle": cycle, "policy_version": v}
@@ -194,6 +220,10 @@ async def main():
                 row.update(await verify_policy(orch, trainer, v, policy(v), prev_sd))
 
                 # 3 rollouts , rewards from the sandbox (+ reward model)
+                if pool:
+                    # fresh prompts every cycle , seeded by the version so a resumed run picks the same ones
+                    picked = random.Random(v).sample(pool, a.prompts_per_cycle)
+                    tasks = default_tasks(a.attempts, a.max_completion_tokens, a.temperature, picked, "pool")
                 trajectories, st = await orch.collect(tasks, step=v)
                 # held out eval of the same policy , saved apart and never published to the trainer
                 ev = None
@@ -225,7 +255,8 @@ async def main():
             t0 = time.time()
             _, batch = consume(manifest)
             prev_sd = {k: t.clone() for k, t in trainer.model.llm.state_dict().items()}
-            train = trainer.train_on_batch(batch)
+            train = train_fn(batch)
+            row["algo"] = a.algo
             row.update({k: train[k] for k in ("pg_loss", "v_loss", "clipfrac", "approx_kl", "kl_vs_ref", "kl_beta",
                                               "logprob_mismatch_max", "trained_on")})
             row["t_train"] = round(time.time() - t0, 2)
@@ -244,6 +275,19 @@ async def main():
                   f"(sandbox {row['sandbox_reward']:+.2f} rm {row['rm_score']:+.2f} , {row['completed']}/{row['rollouts']} ok) | "
                   f"kl_ref {row['kl_vs_ref']:.3f} beta {row['kl_beta']:.3f} | mismatch {row['logprob_mismatch_max']:.0e} | "
                   f"{row['t_cycle']}s{evs}", flush=True)
+            if ev:
+                # keep the best clean policy (the one these eval rollouts came from , before this update)
+                if not row["hacking_alarm"] and row["eval_reward"] > best["eval_reward"]:
+                    shutil.copyfile(policy(row["policy_version"]), best_path)
+                    best = {"policy_version": row["policy_version"], "cycle": cycle, "eval_reward": row["eval_reward"],
+                            "eval_rm": row["eval_rm"], "eval_distinct": row["eval_distinct"]}
+                    json.dump(best, open(best_meta, "w"), indent=2)
+                alarm_streak = alarm_streak + 1 if row["hacking_alarm"] else 0
+                if a.stop_on_alarms and alarm_streak >= a.stop_on_alarms:
+                    print(f"[rl] STOP: {alarm_streak} alarm cycles in a row (top word '{row['eval_top_word']}' in "
+                          f"{row['eval_top_word_share']*100:.0f}% of replies , distinct {row['eval_distinct']:.2f}). "
+                          f"best clean policy is v{best.get('policy_version')} (eval {best['eval_reward']:+.3f})", flush=True)
+                    break
             if ev and row["eval_kl_ref"] > a.max_kl:
                 print(f"[rl] STOP: held out kl vs sft {row['eval_kl_ref']:.2f} > --max-kl {a.max_kl} , "
                       f"policy has drifted too far. last good checkpoint is v{row['policy_version']}", flush=True)
@@ -259,6 +303,9 @@ async def main():
             await orch.sandbox.close()
         print(f"[rl] final policy v{v} verified in tinyserve: serve vs trainer {chk['serve_vs_trainer_max_diff']:.1e} , "
               f"vs previous {chk.get('serve_vs_previous_max_diff', 0):.2f}")
+        if "policy_version" in best:
+            print(f"[rl] best clean policy: v{best['policy_version']} (cycle {best['cycle']}) , held out reward "
+                  f"{best['eval_reward']:+.3f} , saved as {best_path}")
     finally:
         server.stop()
 
