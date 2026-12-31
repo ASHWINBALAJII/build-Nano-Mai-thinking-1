@@ -1,0 +1,233 @@
+# synchronous rl , one full cycle per policy version:
+#
+#   1 start tinyserve with policy v_k          5 ppo consumes the batch
+#   2 verify it serves v_k                     6 save checkpoint v_k+1
+#   3 orchestrator rollouts + sandbox rewards  7 back to 1 with v_k+1
+#   4 publish the trajectory batch , stop tinyserve
+#
+# inference and training never run at the same time , so every rollout in a batch is from exactly
+# the policy being trained (on policy). tinyserve and the trainer both run on cpu so their logprobs match
+#
+# run (sandbox already up , see sandbox/run_sandbox.sh):
+#   python rl_cycle.py --cycles 20
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+import httpx
+import torch
+
+from orchestrator import Orchestrator, TinyServeClient, SandboxClient, default_tasks
+from ppo_trainer import PPOTrainer
+
+
+class TinyServeProcess:
+    # tinyserve as a child process , started and stopped every cycle
+    def __init__(self, port, log_path, device="cpu"):
+        self.port, self.log_path, self.device = port, log_path, device
+        self.proc = None
+        self.url = f"http://127.0.0.1:{port}"
+
+    def start(self, policy_path, version, timeout=120):
+        if self._up():
+            raise RuntimeError(f"something is already serving on port {self.port} , stop it first")
+        log = open(self.log_path, "a")
+        log.write(f"\n===== start {os.path.basename(policy_path)} (v{version}) {time.ctime()}\n")
+        log.flush()
+        self.proc = subprocess.Popen(
+            [sys.executable, "-u", "serve.py", "serve", "--model", policy_path, "--policy-version", str(version),
+             "--device", self.device, "--port", str(self.port)],
+            stdout=log, stderr=subprocess.STDOUT, cwd=os.path.dirname(os.path.abspath(__file__)))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"tinyserve exited with code {self.proc.returncode} , see {self.log_path}")
+            if self._up():
+                return time.time() - t0
+            time.sleep(0.25)
+        self.stop()
+        raise RuntimeError("tinyserve did not come up in time")
+
+    def stop(self):
+        if self.proc is None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self.proc = None
+        # wait for the port to be free so the next start doesnt hit the old server
+        t0 = time.time()
+        while self._up() and time.time() - t0 < 10:
+            time.sleep(0.2)
+
+    def _up(self):
+        try:
+            return httpx.get(self.url + "/health", timeout=1.0).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        h.update(f.read())
+    return h.hexdigest()
+
+def publish(traj_path, stats, batch_dir):
+    # the "published" batch: a manifest pointing at the jsonl , with a hash so the trainer knows it got the same bytes
+    os.makedirs(batch_dir, exist_ok=True)
+    manifest = {**stats, "trajectories": traj_path, "sha256": sha256(traj_path), "published_at": time.time()}
+    path = os.path.join(batch_dir, f"batch_v{stats['policy_version']:04d}.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(manifest, f, indent=2)
+    os.replace(path + ".tmp", path)
+    return path
+
+def consume(manifest_path):
+    m = json.load(open(manifest_path))
+    assert sha256(m["trajectories"]) == m["sha256"], "trajectory batch changed after it was published"
+    return m, [json.loads(l) for l in open(m["trajectories"])]
+
+def fraction_changed(old_sd, new_sd):
+    # how many weights moved at all between versions (what a delta / xor weight sync would have to send)
+    changed = total = 0
+    for k, v in new_sd.items():
+        changed += (v != old_sd[k]).sum().item()
+        total += v.numel()
+    return changed / total
+
+
+async def verify_policy(orch, trainer, expected_version, policy_path, prev_sd=None, tol=1e-3):
+    # tinyserve is up , healthy , says it is v_k , and its logprobs match the trainer's v_k weights exactly
+    pre = await orch.preflight()
+    h = pre["tinyserve"]
+    assert h["policy_version"] == expected_version, f"tinyserve says v{h['policy_version']} , expected v{expected_version}"
+    assert h["model"] == os.path.basename(policy_path), f"tinyserve loaded {h['model']}"
+    probe = await orch.tinyserve.complete("this movie was", 1.0, 32)
+    ch = probe["choices"][0]
+    served = torch.tensor(ch["logprobs"])
+    ours = trainer.logprobs_for(ch["prompt_token_ids"], ch["completion_token_ids"])
+    diff_new = (served - ours).abs().max().item()
+    assert diff_new < tol, f"tinyserve logprobs differ from the trainer's v{expected_version} by {diff_new:.2e}"
+    out = {"serve_vs_trainer_max_diff": diff_new}
+    if prev_sd is not None:
+        # and they are not the old weights anymore
+        cur = {k: v.clone() for k, v in trainer.model.llm.state_dict().items()}
+        trainer.model.llm.load_state_dict(prev_sd)
+        old = trainer.logprobs_for(ch["prompt_token_ids"], ch["completion_token_ids"])
+        trainer.model.llm.load_state_dict(cur)
+        out["serve_vs_previous_max_diff"] = (served - old).abs().max().item()
+        assert out["serve_vs_previous_max_diff"] > tol, "tinyserve is still serving the previous policy"
+    return out
+
+
+async def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cycles", type=int, default=20)
+    ap.add_argument("--init", default="log/sft_model.pt", help="policy v0 (and the frozen kl reference)")
+    ap.add_argument("--run-dir", default="runs/sync_rl")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--sandbox", default="http://127.0.0.1:8100")
+    ap.add_argument("--attempts", type=int, default=8, help="rollouts per task per cycle")
+    ap.add_argument("--concurrency", type=int, default=8)
+    ap.add_argument("--max-completion-tokens", type=int, default=40)
+    ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--lr", type=float, default=5e-5)
+    ap.add_argument("--kl-beta", type=float, default=0.1)
+    ap.add_argument("--ppo-epochs", type=int, default=4)
+    ap.add_argument("--mini-batch-size", type=int, default=8)
+    a = ap.parse_args()
+
+    ckpt_dir = os.path.join(a.run_dir, "checkpoints")
+    traj_dir = os.path.join(a.run_dir, "trajectories")
+    batch_dir = os.path.join(a.run_dir, "batches")
+    os.makedirs(ckpt_dir, exist_ok=True)
+    policy = lambda k: os.path.join(ckpt_dir, f"policy_v{k:04d}.pt")
+    state_path = os.path.join(ckpt_dir, "trainer_state.pt")
+    metrics_path = os.path.join(a.run_dir, "metrics.jsonl")
+
+    # policy v0 = the sft model , or resume from the newest saved version
+    versions = sorted(int(m.group(1)) for f in os.listdir(ckpt_dir) if (m := re.match(r"policy_v(\d+)\.pt$", f)))
+    if not versions:
+        ck = torch.load(a.init, map_location="cpu", weights_only=False)
+        ck = {'model': ck['model'], 'config': ck['config'], 'policy_version': 0}
+        torch.save(ck, policy(0))
+        versions = [0]
+    v = versions[-1]
+    trainer = PPOTrainer(a.init, device="cpu", lr=a.lr, kl_beta=a.kl_beta,
+                         ppo_epochs=a.ppo_epochs, mini_batch_size=a.mini_batch_size)
+    trainer.load(policy(v), state_path)
+    print(f"[rl] starting at policy v{v} ({'fresh from ' + a.init if v == 0 else 'resumed'}) , {a.cycles} cycles")
+
+    server = TinyServeProcess(a.port, os.path.join(a.run_dir, "tinyserve.log"))
+    tasks = default_tasks(a.attempts, a.max_completion_tokens, a.temperature)
+    prev_sd = None
+    try:
+        for cycle in range(a.cycles):
+            row = {"cycle": cycle, "policy_version": v}
+            t_cycle = time.time()
+
+            # 1-2 start tinyserve on v_k and check it really is v_k
+            row["t_start_server"] = round(server.start(policy(v), v), 2)
+            orch = Orchestrator(TinyServeClient(server.url), SandboxClient(a.sandbox), a.concurrency, traj_dir)
+            try:
+                row.update(await verify_policy(orch, trainer, v, policy(v), prev_sd))
+
+                # 3 rollouts , rewards from the sandbox
+                trajectories, st = await orch.collect(tasks, step=v)
+            finally:
+                await orch.tinyserve.close()
+                await orch.sandbox.close()
+            row.update({"rollouts": st["rollouts"], "completed": st["completed"], "failed": st["failed"],
+                        "mean_reward": st["mean_reward"], "t_rollouts": st["seconds"]})
+
+            # 4 publish the batch , stop inference
+            manifest = publish(st["path"], st, batch_dir)
+            server.stop()
+
+            # 5 ppo consumes the published batch
+            t0 = time.time()
+            _, batch = consume(manifest)
+            prev_sd = {k: t.clone() for k, t in trainer.model.llm.state_dict().items()}
+            train = trainer.train_on_batch(batch)
+            row.update({k: train[k] for k in ("pg_loss", "v_loss", "clipfrac", "approx_kl", "kl_vs_ref",
+                                              "logprob_mismatch_max", "trained_on")})
+            row["t_train"] = round(time.time() - t0, 2)
+
+            # 6 save v_k+1
+            v = train["new_policy_version"]
+            trainer.save(policy(v), state_path)
+            row["weights_changed_frac"] = fraction_changed(prev_sd, trainer.model.llm.state_dict())
+            row["t_cycle"] = round(time.time() - t_cycle, 2)
+            with open(metrics_path, "a") as f:
+                f.write(json.dumps(row) + "\n")
+            print(f"[cycle {cycle:3d}] v{row['policy_version']}->v{v} | reward {row['mean_reward']:+.3f} "
+                  f"({row['completed']}/{row['rollouts']} ok) | kl_ref {row['kl_vs_ref']:.4f} | clip {row['clipfrac']:.3f} | "
+                  f"mismatch {row['logprob_mismatch_max']:.1e} | changed {row['weights_changed_frac']*100:.1f}% | "
+                  f"serve {row['t_start_server']}s roll {row['t_rollouts']}s train {row['t_train']}s", flush=True)
+
+        # 7 final check: bring up the last policy and verify it
+        server.start(policy(v), v)
+        orch = Orchestrator(TinyServeClient(server.url), SandboxClient(a.sandbox), a.concurrency, traj_dir)
+        try:
+            chk = await verify_policy(orch, trainer, v, policy(v), prev_sd)
+        finally:
+            await orch.tinyserve.close()
+            await orch.sandbox.close()
+        print(f"[rl] final policy v{v} verified in tinyserve: serve vs trainer {chk['serve_vs_trainer_max_diff']:.1e} , "
+              f"vs previous {chk.get('serve_vs_previous_max_diff', 0):.2f}")
+    finally:
+        server.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

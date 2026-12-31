@@ -47,3 +47,6 @@ scratch/
 
 # training logs and checkpoints
 log/
+
+# rl rollouts written by nano_rl/orchestrator.py
+trajectories/

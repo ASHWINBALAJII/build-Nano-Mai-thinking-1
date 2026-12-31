@@ -1,0 +1,184 @@
+# ppo trainer for the sync rl loop , consumes one published trajectory batch and makes the next policy
+# same ppo as ppo.py (kl penalty vs the frozen sft model , gae , whitened advantages , clipped ratio , value head)
+# but the rollouts come from the orchestrator (tinyserve + sandbox) instead of being generated in here
+#
+# checkpoints:
+#   policy_v{k}.pt      {'model', 'config', 'policy_version'}  what tinyserve loads
+#   trainer_state.pt    {'v_head', 'optimizer', 'policy_version'}  value head + adam state , carried across cycles
+import math
+import os
+from dataclasses import asdict
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from model import MAI, MAIConfig
+from rlhf_heads import MAIWithValueHead
+import tokenizer as tok
+
+
+def masked_mean(x, mask):
+    return (x * mask).sum() / mask.sum()
+
+def masked_whiten(x, mask):
+    mean = masked_mean(x, mask)
+    var = masked_mean((x - mean) ** 2, mask)
+    return (x - mean) * torch.rsqrt(var + 1e-8) # no mean added back , advantages centred on 0
+
+def logprobs_of(logits, ids):
+    # logprob of each next token , [B, T-1]
+    return F.log_softmax(logits[:, :-1].float(), -1).gather(2, ids[:, 1:, None]).squeeze(-1)
+
+
+class PPOTrainer:
+    def __init__(self, ref_path, device="cpu", lr=5e-5, kl_beta=0.1, ppo_epochs=4, mini_batch_size=8,
+                 cliprange=0.2, v_coef=0.1, gamma=1.0, lam=0.95, seed=1337):
+        self.device = device
+        self.kl_beta, self.ppo_epochs, self.mb = kl_beta, ppo_epochs, mini_batch_size
+        self.cliprange, self.v_coef, self.gamma, self.lam = cliprange, v_coef, gamma, lam
+        self.lr = lr
+        torch.manual_seed(seed)
+        self.rng = np.random.default_rng(seed)
+        # frozen reference (the sft model) , the kl penalty keeps the policy close to it
+        ck = torch.load(ref_path, map_location="cpu", weights_only=False)
+        self.config = MAIConfig(**{**ck['config'], 'dropout': 0.0}) # dropout off , ratios must be exact
+        self.ref = MAI(self.config)
+        self.ref.load_state_dict(ck['model'])
+        self.ref.to(device).eval()
+        for p in self.ref.parameters():
+            p.requires_grad = False
+        self.model = None
+        self.optimizer = None
+        self.policy_version = None
+
+    # ---------------- checkpoints ----------------
+    def load(self, policy_path, state_path=None):
+        ck = torch.load(policy_path, map_location="cpu", weights_only=False)
+        self.model = MAIWithValueHead(self.config)
+        sd = ck['model']
+        if any(k.startswith('llm.') for k in sd):
+            sd = {k[4:]: v for k, v in sd.items() if k.startswith('llm.')}
+        self.model.llm.load_state_dict(sd)
+        self.model.to(self.device)
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.lr)
+        self.policy_version = ck.get('policy_version', 0)
+        if state_path and os.path.exists(state_path):
+            st = torch.load(state_path, map_location="cpu", weights_only=False)
+            assert st['policy_version'] == self.policy_version, \
+                f"trainer state is for v{st['policy_version']} , policy is v{self.policy_version}"
+            self.model.v_head.load_state_dict(st['v_head'])
+            self.optimizer.load_state_dict(st['optimizer'])
+
+    def save(self, policy_path, state_path):
+        # tmp + rename so a crash never leaves a half written checkpoint
+        pol = {'model': self.model.llm.state_dict(), 'config': asdict(self.config), 'policy_version': self.policy_version}
+        st = {'v_head': self.model.v_head.state_dict(), 'optimizer': self.optimizer.state_dict(),
+              'policy_version': self.policy_version}
+        for obj, path in ((pol, policy_path), (st, state_path)):
+            torch.save(obj, path + ".tmp")
+            os.replace(path + ".tmp", path)
+
+    # ---------------- batch -> tensors ----------------
+    def collate(self, trajectories):
+        # completed rollouts of the current policy only
+        trs = [t for t in trajectories if t['state'] == 'completed']
+        bad = [t for t in trs if t['policy_version'] != self.policy_version]
+        assert not bad, f"{len(bad)} trajectories from policy v{bad[0]['policy_version']} , trainer is v{self.policy_version}"
+        assert trs, "no completed trajectories"
+        L = max(len(t['prompt_ids']) + len(t['completion_ids']) for t in trs)
+        B = len(trs)
+        ids = torch.full((B, L), tok.EOT, dtype=torch.long)  # right pad , causal attention never sees it
+        mask = torch.zeros(B, L - 1)                          # over next token positions
+        old_lp = torch.zeros(B, L - 1)
+        score = torch.zeros(B)
+        last = torch.zeros(B, dtype=torch.long)               # where the sandbox reward lands
+        for i, t in enumerate(trs):
+            seq = t['prompt_ids'] + t['completion_ids']
+            ids[i, :len(seq)] = torch.tensor(seq)
+            m = torch.tensor(t['response_mask'][1:], dtype=torch.float) # position j predicts token j+1
+            mask[i, :len(m)] = m
+            start = len(t['prompt_ids']) - 1
+            old_lp[i, start:start + len(t['old_logprobs'])] = torch.tensor(t['old_logprobs'])
+            score[i] = t['reward']
+            last[i] = start + len(t['completion_ids']) - 1
+        d = self.device
+        return trs, ids.to(d), mask.to(d), old_lp.to(d), score.to(d), last.to(d)
+
+    # ---------------- one ppo update on one batch ----------------
+    def train_on_batch(self, trajectories):
+        trs, ids, mask, old_lp, score, last = self.collate(trajectories)
+        B = ids.shape[0]
+        rows = torch.arange(B, device=self.device)
+
+        with torch.no_grad():
+            self.model.eval()
+            logits, values, _ = self.model(ids)
+            ref_logits, _, _ = self.ref(ids)
+            cur_lp = logprobs_of(logits, ids)
+            ref_lp = logprobs_of(ref_logits, ids)
+            # inference vs training mismatch , tinyserve made old_lp , we recompute with the same weights
+            mismatch = ((cur_lp - old_lp).abs() * mask).max().item()
+
+            # reward per token = -beta * kl , plus the sandbox reward on the last response token
+            kl = (old_lp - ref_lp) * mask
+            rewards = -self.kl_beta * kl
+            rewards[rows, last] += score
+            values = values[:, :-1] * mask
+
+            # gae backwards over the sequence
+            adv_rev, lastgae = [], 0.0
+            T = rewards.shape[1]
+            for t in reversed(range(T)):
+                nextv = values[:, t + 1] if t < T - 1 else 0.0
+                delta = rewards[:, t] + self.gamma * nextv - values[:, t]
+                lastgae = delta + self.gamma * self.lam * lastgae
+                adv_rev.append(lastgae)
+            adv = torch.stack(adv_rev[::-1], 1)
+            returns = (adv + values) * mask
+            adv = masked_whiten(adv, mask) * mask
+
+        self.model.train() # dropout is 0 , train mode only lets the moe count experts for the balance loss
+        stats = {"pg_loss": [], "v_loss": [], "clipfrac": [], "approx_kl": []}
+        for _ in range(self.ppo_epochs):
+            perm = self.rng.permutation(B)
+            for s in range(0, B, self.mb):
+                mb = torch.as_tensor(perm[s:s + self.mb], device=self.device)
+                lg, vp, aux = self.model(ids[mb])
+                lp = logprobs_of(lg, ids[mb])
+                m = mask[mb]
+                ratio = torch.exp(lp - old_lp[mb])
+                pg1 = -ratio * adv[mb]
+                pg2 = -torch.clamp(ratio, 1 - self.cliprange, 1 + self.cliprange) * adv[mb]
+                pg_loss = masked_mean(torch.max(pg1, pg2), m)
+                v_loss = masked_mean((vp[:, :-1] - returns[mb]) ** 2, m)
+                loss = pg_loss + self.v_coef * v_loss + aux
+                self.optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                self.optimizer.step()
+                self.model.llm.end_global_batch()
+                with torch.no_grad():
+                    stats["pg_loss"].append(pg_loss.item())
+                    stats["v_loss"].append(v_loss.item())
+                    stats["clipfrac"].append(masked_mean(((ratio - 1).abs() > self.cliprange).float(), m).item())
+                    stats["approx_kl"].append(masked_mean(old_lp[mb] - lp, m).item())
+
+        self.policy_version += 1
+        out = {k: float(np.mean(v)) for k, v in stats.items()}
+        out.update({
+            "trained_on": B,
+            "kl_vs_ref": (kl.sum(1) / mask.sum(1).clamp(min=1)).mean().item(),
+            "logprob_mismatch_max": mismatch,
+            "new_policy_version": self.policy_version,
+        })
+        assert all(math.isfinite(v) for v in out.values()), f"non finite training stats: {out}"
+        return out
+
+    @torch.no_grad()
+    def logprobs_for(self, prompt_ids, completion_ids):
+        # used to verify tinyserve is serving exactly these weights
+        ids = torch.tensor([prompt_ids + completion_ids], device=self.device)
+        self.model.eval()
+        lg, _, _ = self.model(ids)
+        return logprobs_of(lg, ids)[0, len(prompt_ids) - 1:].cpu()
