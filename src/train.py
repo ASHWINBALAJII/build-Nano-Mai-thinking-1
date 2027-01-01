@@ -133,7 +133,7 @@ torch.set_float32_matmul_precision('highest')   # keep the router in real fp32 (
 max_lr = 2e-4
 min_lr = max_lr * 0.1    # paper decays only to 0.1x
 warmup_steps = 72        # same ~3.7% warmup as karpathy
-max_steps = 1907         # 1907 * 0.5M = ~1B tokens , about 20 tokens per param
+max_steps = 1907         # 1907 * 0.5M = ~1B tokens
 def get_lr(it):
     # 1) linear warmup for warmup_iters steps
     if it < warmup_steps:

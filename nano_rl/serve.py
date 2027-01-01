@@ -13,7 +13,7 @@ what changes for MAI vs his qwen/llama:
   - gpt2 tiktoken tokenizer , weights come from our own .pt checkpoints
   - runs on mac (mps / cpu) too with the torch attention , cuda gets flash attn + graphs
 
-nano_rl version (1M param MAI): byte level tokenizer , 256 context , and the bits rl needs:
+nano_rl version (tiny MAI): byte level tokenizer , 256 context , and the bits rl needs:
   - per token logprobs + prompt / completion token ids in the response
   - a policy version , bumped every time new weights are loaded
   - pause / resume / update_weights so the trainer can swap weights between rollout phases
@@ -61,7 +61,7 @@ except ImportError:
 class Config:
     model: str                          # our checkpoint , log/latest.pt or sft_model.pt or ppo_model.pt
     dtype: torch.dtype = torch.bfloat16 # bf16 inference
-    max_model_len: int = 256            # prompt + output , the 1M model was trained on 256
+    max_model_len: int = 256            # prompt + output , the tiny model was trained on 256
     attention_backend: str = "flash_attn" # "flash_attn" (fast , cuda only) | "torch" (reference)
 
     # tokens per kv page , 0 = pick for the backend. flash attn needs multiples of 256 ,
@@ -1452,7 +1452,7 @@ def main():
     ap.add_argument("--device", default="")
     ap.add_argument("--policy-version", type=int, default=0, help="which rl policy version these weights are")
     ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16"],
-                    help="fp32 keeps tinyserve logprobs equal to the trainer's (rl needs that) , the 1M model is cheap either way")
+                    help="fp32 keeps tinyserve logprobs equal to the trainer's (rl needs that) , the tiny model is cheap either way")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--bench-num-prompts", type=int, default=100)
     ap.add_argument("--bench-bins", default="1,64,256,512",

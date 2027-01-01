@@ -1,4 +1,4 @@
-# Nano config (~50-60M params) — starting point, we'll finalize together.
+# Nano config — starting point, we'll finalize together.
 # Structure faithful to MAI-Base-1 (Table 1) but counts shrunk to fit the budget.
 
 model:

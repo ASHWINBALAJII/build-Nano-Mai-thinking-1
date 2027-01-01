@@ -1,4 +1,4 @@
-# ppo , step 3 of rlhf (ashwani kumar's 3-RLHF notebook) for the 1M byte level MAI
+# ppo , step 3 of rlhf (ashwani kumar's 3-RLHF notebook) for the tiny byte level MAI
 # the sft model learns to write positive sst2 sentences , scored by the reward model
 # run: python ppo.py   (LOG_DIR has sft_model.pt and reward_model.pt , MAX_STEPS default 250 , DEVICE to force cpu/mps)
 import os
@@ -222,7 +222,7 @@ print(advantages[0])
 print(returns[0])
 
 # ---------------- mini-batch ppo training ----------------
-learning_rate = 3e-5 # a bit higher than the 55M one (1e-5) , small model
+learning_rate = 3e-5 # a bit higher than the full one (1e-5) , small model
 optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
 mini_batch_size = 4
 ppo_epochs = 4

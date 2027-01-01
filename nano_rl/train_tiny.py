@@ -1,6 +1,6 @@
-# pretraining a ~1M param MAI on TinyStories with a byte level vocab
+# pretraining a tiny MAI on TinyStories with a byte level vocab
 # same skeleton as the main repo's src/train.py (karpathy style) , just smaller and tuned for a mac
-# run: python train_1m.py   (LOG_DIR=where to save , MAX_STEPS=override the step count)
+# run: python train_tiny.py   (LOG_DIR=where to save , MAX_STEPS=override the step count)
 import math
 import os
 import sys
@@ -26,9 +26,9 @@ torch.manual_seed(1337)
 if torch.cuda.is_available():
     torch.cuda.manual_seed(1337)
 
-# ~1M params , same MAI architecture just smaller:
+# tiny , same MAI architecture just smaller:
 # 6 layers (5 local + 1 global) , width 128 , 4 q / 2 kv heads of 32 , moe on layers 1,3,5 (8 experts top-2)
-# dropout 0 , a 1M model on millions of stories underfits , it never sees the same text twice
+# dropout 0 , a tiny model on millions of stories underfits , it never sees the same text twice
 config = MAIConfig(n_layer=6, n_embd=128, n_head=4, n_kv_head=2, head_dim=32,
                    vocab_size=tok.VOCAB_SIZE, block_size=256, window_size=128, dropout=0.0)
 model = MAI(config)
@@ -133,11 +133,11 @@ ckpt_path = os.path.join(log_dir, "latest.pt")
 
 torch.set_float32_matmul_precision('highest') # keep the router in real fp32
 
-# small models like a much higher lr than the 55M one
+# small models like a much higher lr than the full one
 max_lr = 2e-3
 min_lr = max_lr * 0.1
 warmup_steps = 100
-max_steps = int(os.environ.get("MAX_STEPS", 3000)) # 3000 * 32k = ~98M bytes , ~100 bytes per param
+max_steps = int(os.environ.get("MAX_STEPS", 3000)) # 3000 * 32k = ~98M bytes
 def get_lr(it):
     # 1) linear warmup for warmup_iters steps
     if it < warmup_steps:

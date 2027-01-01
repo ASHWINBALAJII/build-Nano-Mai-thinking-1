@@ -1,4 +1,4 @@
-# sft , step 1 of rlhf (ashwani kumar's 1-SFT notebook) for the 1M byte level MAI
+# sft , step 1 of rlhf (ashwani kumar's 1-SFT notebook) for the tiny byte level MAI
 # fine-tunes the tinystories model on sst2 movie review sentences
 # run: python sft.py   (LOG_DIR has latest.pt , MAX_STEPS for a quick test , DEVICE to force cpu/mps)
 import os
@@ -75,7 +75,7 @@ print(f"loaded pretrained model from {pretrained_path} (step {ckpt['step']})")
 del ckpt
 
 # ---------------- supervised fine-tuning ----------------
-# 1M model trained at 2e-3 , so it needs a bigger lr than the 55M one (5e-5)
+# tiny model trained at 2e-3 , so it needs a bigger lr than the full one (5e-5)
 optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
 num_epochs = 1
 max_steps = int(os.environ.get("MAX_STEPS", 0)) # 0 = full epoch

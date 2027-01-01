@@ -1,4 +1,4 @@
-# the orchestrator , baseten style rl rollouts for the 1M MAI
+# the orchestrator , baseten style rl rollouts for the tiny MAI
 # coordinates tasks , tinyserve (inference) , the sandbox (reward) and trajectory storage
 # every rollout is a little state machine:
 #   PENDING -> GENERATING -> VALIDATING -> SANDBOX -> GRADING -> COMPLETED   (GRADING only with a grader)

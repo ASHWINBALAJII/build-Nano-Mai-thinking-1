@@ -1,4 +1,4 @@
-# reward model , step 2 of rlhf (ashwani kumar's 2-RM notebook) for the 1M byte level MAI
+# reward model , step 2 of rlhf (ashwani kumar's 2-RM notebook) for the tiny byte level MAI
 # pretrained MAI + a reward head , learns if an sst2 sentence is positive (1) or negative (0)
 # run: python reward_model.py   (LOG_DIR has latest.pt , MAX_STEPS for a quick test , DEVICE to force cpu/mps)
 import os
@@ -80,7 +80,7 @@ print(f"loaded pretrained model from {pretrained_path}")
 
 # ---------------- training config ----------------
 model.to(device)
-optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4) # higher than the 55M one (1e-4) , small model
+optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4) # higher than the full one (1e-4) , small model
 criterion = nn.BCELoss()
 num_epochs = 1
 max_steps = int(os.environ.get("MAX_STEPS", 0)) # 0 = full epoch

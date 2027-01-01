@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 PY=${PY:-python}
 export LOG_DIR=log
 OUT=log/rlhf_output.txt
-while pgrep -f train_1m.py > /dev/null; do sleep 30; done
+while pgrep -f train_tiny.py > /dev/null; do sleep 30; done
 echo "pretraining done , starting rlhf $(date)" >> $OUT
 for s in sft.py reward_model.py ppo.py; do
   echo "================ $s  $(date)" >> $OUT
