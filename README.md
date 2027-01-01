@@ -64,7 +64,7 @@ cd nano_rl && cat README.md
 ## Credits
 
 - Architecture: the MAI-Thinking-1 technical report (Microsoft AI)
-- Training recipe: Andrej Karpathy's build-nanogpt
+- Training recipe: Andrej Karpathy's build-nanogpt, plus my own code written from the MAI-Thinking-1 technical report
 - RLHF: Ashwani Kumar's notebooks
 - Inference engine: Priyam Mazumdar's tinyserve
 - RL system design: Baseten's write-up and talk on sizing RL runs
