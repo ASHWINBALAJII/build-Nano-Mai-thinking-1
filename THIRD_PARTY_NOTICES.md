@@ -68,13 +68,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## tinyserve (Priyam Mazumdar)
+## tinyserve (Priyam Mazumdar), acknowledgement only
 
 Source: https://github.com/priyammaz/tinyserve
 
-The inference engine is adapted from tinyserve: the request and sampling setup, the paged KV cache manager, the continuous-batching scheduler and the engine loop follow its design, rewritten for the MAI model and extended for RL (per-token logprobs, policy versioning, pause / resume / update_weights). It covers these files:
+The inference engine in `infer/` (used by `src/serve.py` and `nano_rl/serve.py`) is my own code. It does the same jobs as tinyserve (paged KV cache, prefix caching, continuous batching, chunked prefill, CUDA graphs, an OpenAI-style API), so credit to Priyam Mazumdar for that feature set, but no tinyserve code is used.
 
-- `src/serve.py`
-- `nano_rl/serve.py`
-
-The tinyserve repo has no license file at the time of writing. Full credit to Priyam Mazumdar for the original design and code.
+Earlier commits of this repo had an engine adapted from tinyserve. It was replaced by the current one.

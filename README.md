@@ -13,8 +13,8 @@ I trained the full model on an A100 GPU, both pretraining and RLHF (PPO and GRPO
 | **Model** | `src/model.py` | the MAI architecture: GQA attention, MoE, RoPE / NoPE |
 | **Pretraining** | `src/train.py` | SlimPajama, about 1B tokens, following Karpathy's build-nanogpt |
 | **RLHF** | `src/sft.py`, `src/reward_model.py`, `src/ppo.py` | SFT → reward model → PPO on SST-2 movie reviews |
-| **Inference** | `src/serve.py` | tinyserve: paged KV cache, continuous batching, OpenAI-style API |
-| **RL system** | `nano_rl/` | orchestrator, tinyserve, Docker sandbox, reward-model judge, PPO / GRPO trainer |
+| **Inference** | `infer/`, `src/serve.py` | my own engine: paged KV cache with prefix caching, continuous batching, chunked prefill, CUDA graphs, OpenAI-style API |
+| **RL system** | `nano_rl/` | orchestrator, inference server, Docker sandbox, reward-model judge, PPO / GRPO trainer |
 
 ## The model
 
@@ -29,7 +29,7 @@ Same structure as the paper, scaled down:
 
 The idea in one line: the model answers prompts, a sandbox scores the answers, the trainer updates the model on those scores, and it repeats. Each cycle:
 
-1. **tinyserve** loads the newest model
+1. the **inference server** loads the newest model
 2. the **orchestrator** sends prompts (8 attempts each) and checks every reply: valid tokens, logprobs, model version
 3. a locked-down **Docker sandbox** and a **reward model** score the replies
 4. inference stops, and the **trainer** runs PPO or GRPO on the batch
@@ -43,7 +43,7 @@ Safety nets run alongside: a reward check before each run, held-out prompts, rew
 - **The judge can be hacked too.** The reward model liked the word "film", so PPO started putting it in about 70% of replies. The alarms caught it.
 - **One bug can wreck training.** A runaway value loss (1.3 → 68,000) turned the model into gibberish, until I detached the value head and clipped its loss.
 - **GRPO beat PPO**, without hacking. With fresh prompts every cycle from a pool of 1,000, it converged: the held-out reward stayed flat around +0.70 for 250 cycles.
-- **Inference and training must agree.** On CPU, tinyserve's logprobs match the trainer's to within 1e-5. On Apple's GPU, tiny rounding differences flip the MoE router's choice of expert and break that match.
+- **Inference and training must agree.** On CPU, the inference server's logprobs match the trainer's to within 1e-5. On Apple's GPU, tiny rounding differences flip the MoE router's choice of expert and break that match.
 
 Full details and numbers are in [`nano_rl/README.md`](nano_rl/README.md).
 
@@ -56,6 +56,7 @@ pip install -r requirements.txt
 python src/train.py                                   # pretraining , checkpoints to log/latest.pt
 python src/sft.py && python src/reward_model.py && python src/ppo.py
 python src/serve.py serve --model log/sft_model.pt    # OpenAI-style server on :8000
+python tests/test_infer.py                            # engine checks , no checkpoint needed
 
 # tiny version + RL system (laptop)
 cd nano_rl && cat README.md
@@ -66,7 +67,7 @@ cd nano_rl && cat README.md
 - Architecture: the MAI-Thinking-1 technical report (Microsoft AI)
 - Training recipe: Andrej Karpathy's [build-nanogpt](https://github.com/karpathy/build-nanogpt) (MIT), plus my own code written from the MAI-Thinking-1 technical report
 - RLHF: Ashwani Kumar's [RLHF_in_notebooks](https://github.com/ash80/RLHF_in_notebooks) (MIT)
-- Inference engine: adapted from Priyam Mazumdar's [tinyserve](https://github.com/priyammaz/tinyserve)
+- Inference engine: my own code, the feature set is modelled on Priyam Mazumdar's [tinyserve](https://github.com/priyammaz/tinyserve)
 - RL system design: Baseten's write-up and talk on sizing RL runs
 
 License notices and the files each project covers are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

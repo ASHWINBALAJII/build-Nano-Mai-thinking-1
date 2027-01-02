@@ -3,5 +3,5 @@ datasets>=2.18      # streaming slimpajama , state_dict for resuming the stream
 tiktoken            # gpt2 tokenizer
 matplotlib          # scripts/plot_loss.py
 numpy
-fastapi             # src/serve.py http server
+fastapi             # infer/http.py , the http api
 uvicorn

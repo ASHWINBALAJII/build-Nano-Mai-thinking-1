@@ -16,22 +16,22 @@ The model is the same MAI architecture as `../src/model.py`, scaled down:
 
 ```
 pretrain (TinyStories) -> SFT (SST-2) -> reward model (SST-2) -> PPO
-                                     \-> RL system: orchestrator + tinyserve + sandbox
+                                     \-> RL system: orchestrator + inference server + sandbox
 ```
 
 | File | What it does |
 |---|---|
 | `tokenizer.py` | byte-level tokenizer |
-| `model.py` | MAI model (copy of `../src/model.py`, so this folder runs on its own) |
+| `model.py` | MAI model (copy of `../src/model.py`) |
 | `train_tiny.py` | pretraining on TinyStories |
 | `sft.py`, `reward_model.py`, `ppo.py`, `rlhf_heads.py` | SFT -> reward model -> PPO on SST-2 |
 | `run_rlhf.sh` | runs the three RLHF steps in order |
-| `serve.py` | tinyserve: paged KV cache, continuous batching, OpenAI-style API, plus RL fields (token ids, per-token logprobs, policy version) and pause / resume / update_weights |
+| `serve.py` | starts the inference engine from `../infer` with the byte tokenizer: paged KV cache, prefix caching, continuous batching, OpenAI-style API, plus RL fields (token ids, per-token logprobs, policy version) and pause / resume / update_weights |
 | `sandbox/` | reward sandbox: stdlib HTTP server with an action allowlist, run in a locked-down Docker container |
 | `orchestrator.py` | rollout controller: FSM per rollout, health checks, inference validation, sandbox calls, bounded concurrency, JSONL trajectories |
 | `ppo_trainer.py` | PPO on a published trajectory batch: adaptive KL penalty against the frozen SFT model, GAE, clipped ratio and clipped value loss, value head on a detached trunk, optimizer state kept across cycles |
 | `grader.py` | second judge: the trained reward model scores each rollout batch inside the orchestrator |
-| `rl_cycle.py` | synchronous RL runner: start tinyserve -> rollouts -> publish batch -> stop tinyserve -> PPO -> save v_k+1 -> restart and verify |
+| `rl_cycle.py` | synchronous RL runner: start the inference server -> rollouts -> publish batch -> stop it -> PPO -> save v_k+1 -> restart and verify |
 
 ## Results (tiny version, on a laptop)
 
@@ -48,7 +48,7 @@ pretrain (TinyStories) -> SFT (SST-2) -> reward model (SST-2) -> PPO
             tasks
               |
       +---------------+   /v1/completions (logprobs, token ids, policy version)   +-----------+
-      | orchestrator  | --------------------------------------------------------> | tinyserve |
+      | orchestrator  | --------------------------------------------------------> | inference |
       |  (FSM +       | <-------------------------------------------------------- |           |
       |   semaphore)  |                                                           +-----------+
       |               |   POST /run {"action": "score_sentiment", "text": ...}   +-----------+
@@ -77,15 +77,15 @@ pretrain (TinyStories) -> SFT (SST-2) -> reward model (SST-2) -> PPO
 ## Synchronous RL cycle (`rl_cycle.py`)
 
 ```
-start tinyserve (v_k) -> verify v_k -> rollouts + sandbox rewards -> publish batch (manifest + sha256)
+start inference (v_k) -> verify v_k -> rollouts + sandbox rewards -> publish batch (manifest + sha256)
       ^                                                                        |
-      |                                                                 stop tinyserve
+      |                                                                 stop inference
       |                                                                        v
 restart with v_k+1 <------ save policy_v{k+1}.pt + trainer_state.pt <------ PPO on the batch
 ```
 
 Inference and training never overlap, so every batch is exactly on-policy. Each cycle checks that:
-- tinyserve reports version k and has loaded `policy_v{k}.pt`
+- the inference server reports version k and has loaded `policy_v{k}.pt`
 - its logprobs match the trainer's v_k weights (max diff < 1e-3, about 1e-5 in practice)
 - after an update, it is no longer serving the previous weights
 - every trajectory in the batch is from v_k
@@ -93,7 +93,7 @@ Inference and training never overlap, so every batch is exactly on-policy. Each 
 
 Each run writes `runs/<name>/checkpoints/`, `trajectories/`, `batches/` and `metrics.jsonl`. It resumes from the newest version.
 
-**Result** (60 cycles, 8 tasks x 8 rollouts, CPU, about 3.5 s per cycle, about 3.5 min total): the mean sandbox reward went from **+0.05 to about +0.88**, with tinyserve vs trainer logprob mismatch about 2e-5 every cycle.
+**Result** (60 cycles, 8 tasks x 8 rollouts, CPU, about 3.5 s per cycle, about 3.5 min total): the mean sandbox reward went from **+0.05 to about +0.88**, with inference vs trainer logprob mismatch about 2e-5 every cycle.
 
 **Two findings:**
 - **Every weight changes every step** (100%, with Adam). Delta weight sync pays off at large scale (Baseten quotes about 2%), but not for a tiny model trained with Adam.
@@ -156,11 +156,11 @@ python train_tiny.py                   # pretraining -> log/latest.pt
 ./run_rlhf.sh                          # sft -> reward model -> ppo
 
 # RL system
-python serve.py serve --model log/sft_model.pt --device cpu &   # tinyserve on :8000
+python serve.py serve --model log/sft_model.pt --device cpu &   # inference server on :8000
 ./sandbox/run_sandbox.sh &                                      # sandbox on :8100 (docker, falls back to a local process)
 python orchestrator.py --attempts 4 --concurrency 8 --max-completion-tokens 40
 
-# full synchronous RL loop (manages tinyserve itself , sandbox must be up)
+# full synchronous RL loop (starts and stops the inference server itself , sandbox must be up)
 python rl_cycle.py --cycles 60          # reward model judge, adaptive KL, held-out eval and alarms on by default
 python rl_cycle.py --algo grpo --attempts 8 --cycles 300 --kl-target 0.35 --eval-attempts 8 --prompt-pool prompts/train_pool.json
 ```
@@ -169,5 +169,5 @@ Docker on macOS without Docker Desktop: `brew install colima docker && colima st
 
 ## Notes
 
-- **Inference / training logprob mismatch.** On CPU, tinyserve's logprobs match the training model to about 1e-5. On the Apple GPU (MPS), even the plain fp32 model differs from CPU by up to about 1.9 nats on some tokens. Small numerical differences flip the MoE router's top-2 choice, and a different expert gives a very different output. For RL, run inference and training on the same device, or have the trainer recompute old logprobs.
+- **Inference / training logprob mismatch.** On CPU, the inference server's logprobs match the training model to about 1e-5. On the Apple GPU (MPS), even the plain fp32 model differs from CPU by up to about 1.9 nats on some tokens. Small numerical differences flip the MoE router's top-2 choice, and a different expert gives a very different output. For RL, run inference and training on the same device, or have the trainer recompute old logprobs.
 - The sandbox is still a word-list scorer, now with negation and a repetition penalty. The reward model judge (about 78% accurate) can be fooled too, which is why there are two judges plus held-out metrics.
