@@ -1,11 +1,11 @@
 # the orchestrator , baseten style rl rollouts for the tiny MAI
-# coordinates tasks , tinyserve (inference) , the sandbox (reward) and trajectory storage
+# coordinates tasks , the inference server , the sandbox (reward) and trajectory storage
 # every rollout is a little state machine:
 #   PENDING -> GENERATING -> VALIDATING -> SANDBOX -> GRADING -> COMPLETED   (GRADING only with a grader)
 #        any step can go -> FAILED (with the error kept on the trajectory)
 # the harness (which action to run , how to check things) lives here , the sandbox only gets {"action", "text"}
 #
-# run (tinyserve + sandbox already up):
+# run (the server + sandbox already up):
 #   python orchestrator.py --attempts 4 --concurrency 8
 import argparse
 import asyncio
@@ -25,8 +25,8 @@ import tokenizer as tok
 # ---------------- rollout states (the fsm) ----------------
 class RolloutState(str, Enum):
     PENDING = "pending"         # made , waiting for a concurrency slot
-    GENERATING = "generating"   # waiting on tinyserve
-    VALIDATING = "validating"   # checking what tinyserve sent back
+    GENERATING = "generating"   # waiting on the server
+    VALIDATING = "validating"   # checking what the server sent back
     SANDBOX = "sandbox"         # waiting on the sandbox for the reward
     GRADING = "grading"         # sandbox done , waiting for the reward model to score the batch
     COMPLETED = "completed"     # trajectory is good , trainer can use it
@@ -133,8 +133,8 @@ class SandboxError(Exception):
     pass
 
 
-# ---------------- tinyserve client ----------------
-class TinyServeClient:
+# ---------------- inference server client ----------------
+class InferenceClient:
     def __init__(self, url, timeout=60.0):
         self.url = url.rstrip("/")
         self.http = httpx.AsyncClient(base_url=self.url, timeout=timeout)
@@ -164,9 +164,9 @@ class TinyServeClient:
         try:
             r = await self.http.post("/v1/completions", json=body)
         except httpx.HTTPError as e:
-            raise InferenceError(f"tinyserve unreachable: {type(e).__name__}")
+            raise InferenceError(f"inference server unreachable: {type(e).__name__}")
         if r.status_code != 200:
-            raise InferenceError(f"tinyserve {r.status_code}: {r.text[:200]}")
+            raise InferenceError(f"inference server {r.status_code}: {r.text[:200]}")
         return r.json()
 
     # sync rl hooks , used by the rl loop between rollout phases
@@ -232,7 +232,7 @@ def validate_inference(resp, prompt, expected_version, vocab_size):
         v_start, v_end = choice["policy_version"], choice["policy_version_end"]
         usage = resp["usage"]
     except (KeyError, IndexError, TypeError) as e:
-        raise ValidationError(f"missing field in tinyserve response: {e}")
+        raise ValidationError(f"missing field in the inference response: {e}")
 
     # token ids are real tokens
     for name, ids in (("prompt", prompt_ids), ("completion", completion_ids)):
@@ -271,9 +271,9 @@ def validate_inference(resp, prompt, expected_version, vocab_size):
 
 # ---------------- the orchestrator ----------------
 class Orchestrator:
-    def __init__(self, tinyserve: TinyServeClient, sandbox: SandboxClient, max_concurrency=8, out_dir="trajectories",
+    def __init__(self, inference: InferenceClient, sandbox: SandboxClient, max_concurrency=8, out_dir="trajectories",
                  grader=None, rm_weight=0.5):
-        self.tinyserve = tinyserve
+        self.inference = inference
         self.sandbox = sandbox
         self.grader = grader       # optional second judge (RewardModelGrader) , scores the whole batch at once
         self.rm_weight = rm_weight # final reward = (1 - w) * sandbox + w * reward model
@@ -284,29 +284,29 @@ class Orchestrator:
         self.peak_in_flight = 0
 
     async def preflight(self):
-        # is tinyserve up , serving , not paused , and is the sandbox up with our action
-        h = await self.tinyserve.health()
+        # is the server up , serving , not paused , and is the sandbox up with our action
+        h = await self.inference.health()
         if h.get("status") != "ok":
-            raise RuntimeError(f"tinyserve not healthy: {h}")
-        info = await self.tinyserve.model_info()
+            raise RuntimeError(f"inference server not healthy: {h}")
+        info = await self.inference.model_info()
         self.vocab_size = info["vocab_size"]
         # a tiny real request end to end , proves the completions endpoint works
-        probe = await self.tinyserve.complete("this movie was", 1.0, 2)
+        probe = await self.inference.complete("this movie was", 1.0, 2)
         validate_inference(probe, "this movie was", h["policy_version"], self.vocab_size)
         s = await self.sandbox.health()
         missing = ALLOWED_ACTIONS - set(s.get("actions", []))
         if s.get("status") != "ok" or missing:
             raise RuntimeError(f"sandbox not ready: {s}")
-        return {"tinyserve": h, "model": info, "sandbox": s}
+        return {"inference": h, "model": info, "sandbox": s}
 
     async def run_rollout(self, ro: Rollout, sem: asyncio.Semaphore, expected_version: int):
         task = ro.task
-        async with sem: # at most max_concurrency rollouts talk to tinyserve at once
+        async with sem: # at most max_concurrency rollouts talk to the server at once
             self.in_flight += 1
             self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
             try:
                 ro.to(RolloutState.GENERATING)
-                resp = await self.tinyserve.complete(task.prompt, task.temperature, task.max_completion_tokens)
+                resp = await self.inference.complete(task.prompt, task.temperature, task.max_completion_tokens)
 
                 ro.to(RolloutState.VALIDATING)
                 ro.inference = validate_inference(resp, task.prompt, expected_version, self.vocab_size)
@@ -420,7 +420,7 @@ class Orchestrator:
 
     async def collect(self, tasks, step=0, out_dir=None):
         # one rollout phase: every attempt of every task , concurrently but capped by the semaphore
-        expected_version = await self.tinyserve.policy_version()
+        expected_version = await self.inference.policy_version()
         sem = asyncio.Semaphore(self.max_concurrency)
         self.peak_in_flight = 0
         rollouts = [Rollout(t, a) for t in tasks for a in range(t.num_attempts)]
@@ -429,7 +429,7 @@ class Orchestrator:
         if self.grader:
             self.grade(rollouts)
         # the version must not have moved while the phase ran either
-        if await self.tinyserve.policy_version() != expected_version:
+        if await self.inference.policy_version() != expected_version:
             for ro in rollouts:
                 if ro.state == RolloutState.COMPLETED:
                     ro.state, ro.error = RolloutState.FAILED, "policy version changed during the phase"
@@ -476,21 +476,21 @@ def diversity_metrics(completions):
 
 async def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tinyserve", default="http://127.0.0.1:8000")
+    ap.add_argument("--inference", default="http://127.0.0.1:8000")
     ap.add_argument("--sandbox", default="http://127.0.0.1:8100")
     ap.add_argument("--attempts", type=int, default=4, help="rollouts per task")
-    ap.add_argument("--concurrency", type=int, default=8, help="max rollouts talking to tinyserve at once")
+    ap.add_argument("--concurrency", type=int, default=8, help="max rollouts talking to the server at once")
     ap.add_argument("--max-completion-tokens", type=int, default=10)
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--out-dir", default="trajectories")
     ap.add_argument("--step", type=int, default=0)
     a = ap.parse_args()
 
-    ts, sb = TinyServeClient(a.tinyserve), SandboxClient(a.sandbox)
+    ts, sb = InferenceClient(a.inference), SandboxClient(a.sandbox)
     orch = Orchestrator(ts, sb, a.concurrency, a.out_dir)
     try:
         pre = await orch.preflight()
-        print(f"[preflight] tinyserve ok , model {pre['model']['id']} , policy v{pre['tinyserve']['policy_version']} , "
+        print(f"[preflight] inference server ok , model {pre['model']['id']} , policy v{pre['inference']['policy_version']} , "
               f"vocab {pre['model']['vocab_size']} | sandbox ok , actions {pre['sandbox']['actions']}")
         tasks = default_tasks(a.attempts, a.max_completion_tokens, a.temperature)
         trajectories, stats = await orch.collect(tasks, a.step)

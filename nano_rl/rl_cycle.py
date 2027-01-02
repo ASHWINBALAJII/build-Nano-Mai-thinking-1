@@ -1,13 +1,13 @@
 # synchronous rl , one full cycle per policy version:
 #
-#   1 start tinyserve with policy v_k          5 ppo consumes the batch
+#   1 start the server with policy v_k          5 ppo consumes the batch
 #   2 verify it serves v_k                     6 save checkpoint v_k+1
 #   3 orchestrator rollouts + sandbox rewards  7 back to 1 with v_k+1
 #     + reward model grade , held out eval
-#   4 publish the trajectory batch , stop tinyserve
+#   4 publish the trajectory batch , stop the server
 #
 # inference and training never run at the same time , so every rollout in a batch is from exactly
-# the policy being trained (on policy). tinyserve and the trainer both run on cpu so their logprobs match
+# the policy being trained (on policy). the server and the trainer both run on cpu so their logprobs match
 #
 # run (sandbox already up , see sandbox/run_sandbox.sh):
 #   python rl_cycle.py --cycles 20
@@ -26,13 +26,13 @@ import time
 import httpx
 import torch
 
-from orchestrator import Orchestrator, TinyServeClient, SandboxClient, default_tasks, eval_tasks
+from orchestrator import Orchestrator, InferenceClient, SandboxClient, default_tasks, eval_tasks
 from grader import RewardModelGrader
 from ppo_trainer import PPOTrainer
 
 
-class TinyServeProcess:
-    # tinyserve as a child process , started and stopped every cycle
+class InferenceProcess:
+    # the server as a child process , started and stopped every cycle
     def __init__(self, port, log_path, device="cpu"):
         self.port, self.log_path, self.device = port, log_path, device
         self.proc = None
@@ -51,12 +51,12 @@ class TinyServeProcess:
         t0 = time.time()
         while time.time() - t0 < timeout:
             if self.proc.poll() is not None:
-                raise RuntimeError(f"tinyserve exited with code {self.proc.returncode} , see {self.log_path}")
+                raise RuntimeError(f"the server exited with code {self.proc.returncode} , see {self.log_path}")
             if self._up():
                 return time.time() - t0
             time.sleep(0.25)
         self.stop()
-        raise RuntimeError("tinyserve did not come up in time")
+        raise RuntimeError("the server did not come up in time")
 
     def stop(self):
         if self.proc is None:
@@ -111,17 +111,17 @@ def fraction_changed(old_sd, new_sd):
 
 
 async def verify_policy(orch, trainer, expected_version, policy_path, prev_sd=None, tol=1e-3):
-    # tinyserve is up , healthy , says it is v_k , and its logprobs match the trainer's v_k weights exactly
+    # the server is up , healthy , says it is v_k , and its logprobs match the trainer's v_k weights exactly
     pre = await orch.preflight()
-    h = pre["tinyserve"]
-    assert h["policy_version"] == expected_version, f"tinyserve says v{h['policy_version']} , expected v{expected_version}"
-    assert h["model"] == os.path.basename(policy_path), f"tinyserve loaded {h['model']}"
-    probe = await orch.tinyserve.complete("this movie was", 1.0, 32)
+    h = pre["inference"]
+    assert h["policy_version"] == expected_version, f"the server says v{h['policy_version']} , expected v{expected_version}"
+    assert h["model"] == os.path.basename(policy_path), f"the server loaded {h['model']}"
+    probe = await orch.inference.complete("this movie was", 1.0, 32)
     ch = probe["choices"][0]
     served = torch.tensor(ch["logprobs"])
     ours = trainer.logprobs_for(ch["prompt_token_ids"], ch["completion_token_ids"])
     diff_new = (served - ours).abs().max().item()
-    assert diff_new < tol, f"tinyserve logprobs differ from the trainer's v{expected_version} by {diff_new:.2e}"
+    assert diff_new < tol, f"the server logprobs differ from the trainer's v{expected_version} by {diff_new:.2e}"
     out = {"serve_vs_trainer_max_diff": diff_new}
     if prev_sd is not None:
         # and they are not the old weights anymore
@@ -130,7 +130,7 @@ async def verify_policy(orch, trainer, expected_version, policy_path, prev_sd=No
         old = trainer.logprobs_for(ch["prompt_token_ids"], ch["completion_token_ids"])
         trainer.model.llm.load_state_dict(cur)
         out["serve_vs_previous_max_diff"] = (served - old).abs().max().item()
-        assert out["serve_vs_previous_max_diff"] > tol, "tinyserve is still serving the previous policy"
+        assert out["serve_vs_previous_max_diff"] > tol, "the server is still serving the previous policy"
     return out
 
 
@@ -182,7 +182,7 @@ async def main():
     trainer.load(policy(v), state_path)
     print(f"[rl] starting at policy v{v} ({'fresh from ' + a.init if v == 0 else 'resumed'}) , {a.cycles} cycles")
 
-    server = TinyServeProcess(a.port, os.path.join(a.run_dir, "tinyserve.log"))
+    server = InferenceProcess(a.port, os.path.join(a.run_dir, "inference.log"))
     tasks = default_tasks(a.attempts, a.max_completion_tokens, a.temperature)
     pool = json.load(open(a.prompt_pool))["prompts"] if a.prompt_pool else None
     held_out = eval_tasks(a.eval_attempts, a.max_completion_tokens, a.temperature) if a.eval_attempts else []
@@ -196,7 +196,7 @@ async def main():
     alarm_streak = 0
     train_fn = trainer.train_on_batch_grpo if a.algo == "grpo" else trainer.train_on_batch
 
-    # audit the reward before spending any compute on it (needs only the sandbox + grader , not tinyserve)
+    # audit the reward before spending any compute on it (needs only the sandbox + grader , not the server)
     auditor = Orchestrator(None, SandboxClient(a.sandbox), grader=grader, rm_weight=a.rm_weight)
     try:
         audit, failed = await auditor.audit_reward()
@@ -212,9 +212,9 @@ async def main():
             row = {"cycle": cycle, "policy_version": v}
             t_cycle = time.time()
 
-            # 1-2 start tinyserve on v_k and check it really is v_k
+            # 1-2 start the server on v_k and check it really is v_k
             row["t_start_server"] = round(server.start(policy(v), v), 2)
-            orch = Orchestrator(TinyServeClient(server.url), SandboxClient(a.sandbox), a.concurrency, traj_dir,
+            orch = Orchestrator(InferenceClient(server.url), SandboxClient(a.sandbox), a.concurrency, traj_dir,
                                 grader, a.rm_weight)
             try:
                 row.update(await verify_policy(orch, trainer, v, policy(v), prev_sd))
@@ -230,7 +230,7 @@ async def main():
                 if held_out:
                     ev_trajs, ev = await orch.collect(held_out, step=v, out_dir=eval_dir)
             finally:
-                await orch.tinyserve.close()
+                await orch.inference.close()
                 await orch.sandbox.close()
             row.update({"rollouts": st["rollouts"], "completed": st["completed"], "failed": st["failed"],
                         "mean_reward": st["mean_reward"], "sandbox_reward": st["mean_sandbox_reward"],
@@ -295,13 +295,13 @@ async def main():
 
         # 7 final check: bring up the last policy and verify it
         server.start(policy(v), v)
-        orch = Orchestrator(TinyServeClient(server.url), SandboxClient(a.sandbox), a.concurrency, traj_dir)
+        orch = Orchestrator(InferenceClient(server.url), SandboxClient(a.sandbox), a.concurrency, traj_dir)
         try:
             chk = await verify_policy(orch, trainer, v, policy(v), prev_sd)
         finally:
-            await orch.tinyserve.close()
+            await orch.inference.close()
             await orch.sandbox.close()
-        print(f"[rl] final policy v{v} verified in tinyserve: serve vs trainer {chk['serve_vs_trainer_max_diff']:.1e} , "
+        print(f"[rl] final policy v{v} verified in the server: serve vs trainer {chk['serve_vs_trainer_max_diff']:.1e} , "
               f"vs previous {chk.get('serve_vs_previous_max_diff', 0):.2f}")
         if "policy_version" in best:
             print(f"[rl] best clean policy: v{best['policy_version']} (cycle {best['cycle']}) , held out reward "

@@ -1,9 +1,9 @@
 # ppo trainer for the sync rl loop , consumes one published trajectory batch and makes the next policy
 # same ppo as ppo.py (kl penalty vs the frozen sft model , gae , whitened advantages , clipped ratio , value head)
-# but the rollouts come from the orchestrator (tinyserve + sandbox) instead of being generated in here
+# but the rollouts come from the orchestrator (the server + sandbox) instead of being generated in here
 #
 # checkpoints:
-#   policy_v{k}.pt      {'model', 'config', 'policy_version'}  what tinyserve loads
+#   policy_v{k}.pt      {'model', 'config', 'policy_version'}  what the server loads
 #   trainer_state.pt    {'v_head', 'optimizer', 'kl_beta', 'policy_version'}  carried across cycles
 #
 # adaptive kl: beta moves up when the policy drifts past kl_target from sft and down when it is under ,
@@ -132,7 +132,7 @@ class PPOTrainer:
             ref_logits, _, _ = self.ref(ids)
             cur_lp = logprobs_of(logits, ids)
             ref_lp = logprobs_of(ref_logits, ids)
-            # inference vs training mismatch , tinyserve made old_lp , we recompute with the same weights
+            # inference vs training mismatch , the server made old_lp , we recompute with the same weights
             mismatch = ((cur_lp - old_lp).abs() * mask).max().item()
 
             # reward per token = -beta * kl , plus the sandbox reward on the last response token
@@ -288,7 +288,7 @@ class PPOTrainer:
 
     @torch.no_grad()
     def logprobs_for(self, prompt_ids, completion_ids):
-        # used to verify tinyserve is serving exactly these weights
+        # used to verify the server is serving exactly these weights
         ids = torch.tensor([prompt_ids + completion_ids], device=self.device)
         self.model.eval()
         lg, _, _ = self.model(ids)
