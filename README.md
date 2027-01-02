@@ -1,10 +1,10 @@
-# build-Nano-Mai-thinking-1
+# build-nano-llm-stack
 
 A small, from-scratch rebuild of Microsoft AI's **MAI-Thinking-1** training stack in plain PyTorch: pretraining, RLHF (SFT → reward model → PPO), an inference engine, and an RL system in the style of Baseten's.
 
 I trained the full model on an A100 GPU, both pretraining and RLHF (PPO and GRPO). The [`nano_rl/`](nano_rl/) folder is a tiny version of the whole thing that runs on a laptop, so you can see how all the pieces fit together.
 
-**Read it commit by commit.** I wrote the pretraining and RLHF code one piece at a time, one commit per idea (attention, MoE, bf16, the optimizer, SFT, reward model, PPO ...), so it's easier for you to follow along. Start from the [first commit](https://github.com/ASHWINBALAJII/build-Nano-Mai-thinking-1/commits/main) and move forward.
+**Read it commit by commit.** I wrote the pretraining and RLHF code one piece at a time, one commit per idea (attention, MoE, bf16, the optimizer, SFT, reward model, PPO ...), so it's easier for you to follow along. Start from the [first commit](https://github.com/ASHWINBALAJII/build-nano-llm-stack/commits/main) and move forward.
 
 ## What's inside
 
